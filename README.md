@@ -60,6 +60,10 @@
 
 ## USB DAC 兼容性
 
+**接入小尾巴后，固件会自动识别。** 状态栏出现 `DAC` 表示已切换到外置音频。请先调低音量，再开始试听。
+
+「系统设置 → 音频输出」只显示当前状态，无法手动切换 UAC 版本。显示「USB DAC」或「USB 线控」时，声音通过小尾巴输出。若仍显示「机身音频」，说明外置输出尚未启用。
+
 **已实测播放和三键线控**　魅蓝 lifeme Hi-Fi Audio 3（USB ID `3302:3398`）可播放音频，耳机中键控制播放/暂停，音量加减有效。长按连续调节尚未实机复测。[魅蓝 HiFi 3 的公开资料](https://dcdv.zol.com.cn/918/9187225.html)标注 **CX31993**，实测样机未拆机核对芯片。
 
 **机身音频**　[Cardputer-Adv 的硬件规格](https://docs.m5stack.com/en/core/Cardputer-Adv)列出 **ES8311** 音频编解码器和 **NS4150B** 扬声器功放。机身 3.5 毫米和外放为单声道，外接兼容的 USB DAC 可输出立体声。
@@ -68,20 +72,20 @@
 
 以下型号**均未在本机实测**。固件按成品的 USB 音频接口匹配。同一款 DAC 芯片配上不同的 USB 控制器或固件，支持的模式也会不同。
 
-| 常见设备或方案 | DAC 芯片或丝印 | 使用建议 |
-| --- | --- | --- |
-| [飞傲 KA11 USB-C](https://cn.fiio.com/product_details/126.html) | CS43131 | 可用安卓版 [FiiO Control](https://www.fiio.com/newsinfo/895475.html) 切到 UAC1 再试 |
-| [飞傲 KA13](https://www.fiio.com/ka13_parameters) | 双 CS43131 | [不支持 UAC1](https://fiio.com/newsinfo/869686.html)，需核对 UAC2 接口 |
-| [飞傲 KA15](https://www.fiio.com/ka15) | 双 CS43198 | 可先试 UAC1 模式 |
-| [飞傲 KA17](https://fiio.com/KA17) | 双 ES9069Q | 可先试 UAC1 模式，注意供电需求 |
-| [Apple USB-C 转 3.5 毫米 A2049](https://www.cnbeta.com.tw/articles/tech/783967.htm) | Cirrus Logic 46L06-CWZR（拆解丝印） | 需确认实际提供的 PCM 格式 |
-| 其他 USB-C 小尾巴 | CX31993、[Realtek ALC5686](https://igorslab.de/wp-content/uploads/2025/01/ALC5686.pdf#page=8)、[昆腾微 KT02H20](https://www.ktmicro.com/?usb_104%2F394.html=) | 以成品的 USB 接口和供电需求为准 |
+| 常见设备或方案 | DAC 芯片或丝印 |
+| --- | --- |
+| [飞傲 KA11 USB-C](https://cn.fiio.com/product_details/126.html) | CS43131 |
+| [飞傲 KA13](https://www.fiio.com/ka13_parameters) | 双 CS43131 |
+| [飞傲 KA15](https://www.fiio.com/ka15) | 双 CS43198 |
+| [飞傲 KA17](https://fiio.com/KA17) | 双 ES9069Q |
+| [Apple USB-C 转 3.5 毫米 A2049](https://www.cnbeta.com.tw/articles/tech/783967.htm) | Cirrus Logic 46L06-CWZR（拆解丝印） |
+| 其他 USB-C 小尾巴 | CX31993、[Realtek ALC5686](https://igorslab.de/wp-content/uploads/2025/01/ALC5686.pdf#page=8)、[昆腾微 KT02H20](https://www.ktmicro.com/?usb_104%2F394.html=) |
 
-### 怎样判断能否使用
+### USB 音频规格
 
-- 本版 USB 输出固定为 **16 位 / 48 kHz / 双声道 PCM**。优先试 UAC1。仅提供 24 位或 32 位接口的设备不适用，本版不输出 24 位 / 96 kHz。
-- 部分 UAC2 设备可用，时钟需可读取并能工作在 48 kHz，异步输出还需独立反馈端点。
-- 接入后确认状态栏出现 `DAC`，从低音量开始试听。耳机线控单独适配，目前只匹配上述 lifeme 的 USB ID。
+- 固件自动匹配 UAC1 和部分 UAC2 设备，USB 输出固定为 **16 位 / 48 kHz / 双声道 PCM**。仅提供 24 位或 32 位接口的设备不适用，本版不输出 24 位 / 96 kHz。
+- UAC2 设备的时钟需可读取并能工作在 48 kHz，异步输出还需独立反馈端点。
+- 耳机线控单独适配，目前只匹配上述 lifeme 的 USB ID。
 
 ![DAC 状态栏预览](UI/DAC-small.png)
 
