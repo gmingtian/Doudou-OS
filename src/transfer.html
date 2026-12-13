@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doudou OS · Wi-Fi 文件传输</title>
+<style>
+:root{color-scheme:dark;--bg:#10191d;--panel:#172328;--line:#34434a;--ink:#eef3eb;--muted:#adc0c0;--green:#8fe7ac;font:16px "PingFang SC",system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+*{box-sizing:border-box}body{max-width:920px;margin:0 auto;padding:36px 24px 60px}header,.tools,.crumbs,.row,.clip,.toolbar,form{display:flex;align-items:center;gap:10px}header{justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:19px}header strong{font:700 27px monospace;letter-spacing:-2px;color:var(--green)}h1{font-size:18px;font-weight:550;margin:0}.toolbar{margin:24px 0 14px;justify-content:space-between;flex-wrap:wrap}.tools,form{flex-wrap:wrap}button,input{font:inherit}button,input[type=search],dialog input{border:1px solid var(--line);border-radius:4px;color:var(--ink);background:var(--panel);padding:8px 12px}button{cursor:pointer}button:hover,button:focus-visible,a:hover{color:var(--green);border-color:var(--green)}button:disabled{opacity:.5;cursor:wait}.primary{background:var(--green);border-color:var(--green);color:#142019}.primary:hover{background:#b2f1c4;color:#142019}input[type=search]{min-width:0;width:14em}
+.crumbs{flex-wrap:wrap;min-height:49px;gap:7px;color:var(--muted)}.crumbs button,.name,.more{border:0;background:none;padding:4px}.crumbs button{color:var(--green)}.crumbs b{overflow-wrap:anywhere}.listing{border-top:1px solid var(--line)}.row{min-height:55px;border-bottom:1px solid var(--line);padding:7px 3px;position:relative}.type{width:36px;flex:none;text-align:center;color:var(--green);font:12px monospace}.entry{flex:1;min-width:0}.name{font:inherit;color:var(--ink);text-decoration:none;overflow-wrap:anywhere;text-align:left}.sub{display:block;font-size:12px;color:var(--muted);margin:2px 4px;overflow-wrap:anywhere}.size{font:13px monospace;color:var(--muted);white-space:nowrap}.more{padding:5px 9px;font-weight:700}.menu{position:absolute;right:4px;top:calc(100% - 6px);background:#223038;border:1px solid var(--line);padding:4px;z-index:2;min-width:110px;box-shadow:0 8px 28px #0008}.menu button{display:block;width:100%;text-align:left;background:none;border:0}.danger{color:#ffaaa2}.clip{padding:11px 12px;margin:10px 0;background:#20362c;flex-wrap:wrap}.clip span{flex:1;overflow-wrap:anywhere}#msg,.empty{color:var(--muted);font-size:14px}.empty{padding:22px 4px}#msg:empty{margin:0}.panelTitle{margin:0 0 8px;font-size:16px}dialog{color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;max-width:min(90vw,440px);width:100%;padding:20px}dialog::backdrop{background:#000a}dialog input{width:100%}dialog p{overflow-wrap:anywhere}.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}[hidden]{display:none!important}@media(max-width:570px){body{padding:18px 12px}.toolbar{align-items:stretch}form{width:100%}input[type=search]{flex:1;width:6em}.row{min-height:51px}}
+.selectbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;min-height:44px;color:var(--muted);font-size:14px}.selectbar label{display:flex;align-items:center;gap:8px}.selectbar button{padding:4px 9px;font-size:14px}.selectbar input,.row input{width:17px;height:17px;margin:0 2px;accent-color:var(--green);cursor:pointer}.bulk{display:inline-flex;flex-wrap:wrap;gap:7px;align-items:center}
+.meter{margin-top:18px;padding:14px 16px;background:var(--panel);border:1px solid var(--line);border-radius:4px}.meterHead,.meterFoot{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.meterHead strong{overflow-wrap:anywhere;min-width:0}.meterHead output,.meterFoot{font:14px monospace;font-variant-numeric:tabular-nums}.meterFoot{flex-wrap:wrap;color:var(--muted)}progress{width:100%;height:8px;display:block;margin:12px 0;accent-color:var(--green)}
+
+dialog{max-height:85dvh;overflow:auto}
+.crumbs,.clip,.meterHead{overflow-wrap:anywhere}
+.meterHead strong,.clip span{min-width:0}
+@media(max-width:600px){
+ body{padding:14px 12px 24px}.toolbar{align-items:stretch;margin:16px 0 8px}
+ .tools{display:grid;grid-template-columns:1fr 1fr;width:100%}
+ .toolbar form{display:flex;width:100%;min-width:0}.toolbar input[type=search]{min-width:0}
+ .selectbar .bulk{width:100%;flex-wrap:wrap}.row{gap:5px}.type{width:30px}
+ button,.menu button,.selectbar button,.crumbs button,.row .more,.name{min-height:42px}
+ .entry .name{display:inline-flex;align-items:center;max-width:100%;word-break:break-word}
+ .row .more{min-width:40px}.row .menu{right:0;min-width:148px}
+ .meterHead{align-items:flex-start}.meterFoot{row-gap:2px}
+}
+</style>
+<header><strong>Doudou OS</strong><h1>Wi-Fi 文件传输</h1></header>
+<section id="meter" class="meter" aria-label="上传进度" hidden>
+<div class="meterHead"><strong id="uploadTitle"></strong><output id="percent"></output></div>
+<progress id="bar" max="100" value="0" aria-label="当前文件发送进度"></progress>
+<div class="meterFoot"><span id="sentBytes"></span><span id="speed"></span></div>
+</section>
+<main>
+<nav class="crumbs" id="crumbs" aria-label="当前目录"></nav>
+<div class="toolbar">
+<div class="tools"><button type="button" class="primary" id="upload">上传文件</button><input id="files" type="file" multiple hidden><button type="button" id="mkdir">新建目录</button></div>
+<form id="find"><input type="search" id="query" aria-label="搜索当前目录及子目录" placeholder="搜索当前目录及子目录" required><button>搜索</button><button type="button" id="endSearch" hidden>退出搜索</button></form>
+</div>
+<div id="clip" class="clip" hidden><span id="clipText"></span><button id="paste"></button><button id="cancelClip">取消</button></div>
+<p id="msg" role="status" aria-live="polite"></p>
+<div class="selectbar"><label><input id="all" type="checkbox">全选</label><span class="bulk" id="bulk" hidden>
+<span id="count"></span><button id="bulkCopy">复制</button><button id="bulkMove">移动</button><button class="danger" id="bulkDelete">删除</button><button id="clear">清除选择</button></span></div>
+<div id="list" class="listing" aria-label="文件列表"></div>
+<button id="moreResults" hidden>更多结果</button>
+</main>
+<dialog id="dialog" aria-labelledby="title"><h2 class="panelTitle" id="title"></h2><p id="detail"></p>
+<form id="dialogForm" style="display:block"><input id="value" aria-label="名称" autocomplete="off">
+<div class="actions"><button type="button" id="dismiss">取消</button><button id="confirm" type="submit"></button></div></form></dialog>
+<script>
+'use strict';
+const english=document.documentElement.lang==='en';
+const t=(zh,en)=>english?en:zh;
+if(english){
+ const labels={"Doudou OS · Wi-Fi 文件传输": "Doudou OS · Wi-Fi transfer", "Wi-Fi 文件传输": "Wi-Fi transfer", "上传进度": "Upload progress", "当前文件发送进度": "Current upload progress", "当前目录": "Current folder", "上传文件": "Upload files", "新建目录": "New folder", "搜索当前目录及子目录": "Search this folder and subfolders", "搜索": "Search", "退出搜索": "Exit search", "取消": "Cancel", "全选": "Select all", "复制": "Copy", "移动": "Move", "删除": "Delete", "清除选择": "Clear selection", "文件列表": "Files", "更多结果": "More results", "名称": "Name"};
+ const walker=document.createTreeWalker(document.documentElement,NodeFilter.SHOW_TEXT);
+ for(let n;n=walker.nextNode();)if(Object.hasOwn(labels,n.nodeValue.trim()))n.nodeValue=labels[n.nodeValue.trim()];
+ for(const item of document.querySelectorAll('[aria-label],[placeholder]'))
+  for(const attr of ['aria-label','placeholder'])if(item.hasAttribute(attr)&&labels[item.getAttribute(attr)])item.setAttribute(attr,labels[item.getAttribute(attr)]);
+}
+const el=id=>document.getElementById(id);
+const selected=new Map();
+let folderItems=[],searchPending=false;
+const join=(dir,name)=>dir?dir+'/'+name:name;
+const parent=path=>path.split('/').slice(0,-1).join('/');
+const route=(name,path)=>'/'+name+'?'+encodeURIComponent(path);
+let current='', clipboard=null, controller=null, searching=false, busy=false, results=[], shown=0;
+function message(s){el('msg').textContent=s}
+function button(s,fn,cls=''){
+ const b=document.createElement('button');b.type='button';b.textContent=s;b.className=cls;b.onclick=fn;return b;
+}
+function stopReads(){
+ if(controller)controller.abort();
+ controller=new AbortController();
+ closeMenu();return controller.signal;
+}
+function updateSelection(sync=false){
+ const total=searching?results.length:folderItems.length;
+ el('all').disabled=busy||searchPending||!total;
+ el('all').checked=!!total&&selected.size===total;
+ el('all').indeterminate=selected.size>0&&selected.size<total;
+ el('bulk').hidden=!selected.size;
+ el('count').textContent=t('已选 ',"Selected ")+selected.size+t(' 项'," items");
+ if(sync)for(const box of el('list').querySelectorAll('input[type=checkbox]'))box.checked=selected.has(box.dataset.path);
+}
+el('all').onchange=()=>{
+ selected.clear();
+ if(el('all').checked)for(const item of searching?results:folderItems)selected.set(item.path,item);
+ updateSelection(true);
+};
+el('clear').onclick=()=>{selected.clear();updateSelection(true)};
+function effectiveItems(){
+ return [...selected.values()].filter(({path})=>{
+  for(let dir=parent(path);dir;dir=parent(dir))if(selected.has(dir))return false;
+  return true;
+ });
+}
+el('bulkCopy').onclick=()=>pick('copy',effectiveItems());
+el('bulkMove').onclick=()=>pick('move',effectiveItems());
+el('bulkDelete').onclick=()=>removeItems(effectiveItems());
+function closeMenu(){document.querySelector('.menu')?.remove()}
+document.addEventListener('click',e=>{if(!e.target.closest('.menu,.more'))closeMenu()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeMenu()});
+function crumbs(){
+ const bar=el('crumbs');bar.replaceChildren();
+ const parts=current?current.split('/'):[];
+ [t('存储卡',"SD card"),...parts].forEach((name,i)=>{
+  if(i){const sep=document.createElement('span');sep.textContent='/';bar.append(sep)}
+  if(i===parts.length){const b=document.createElement('b');b.textContent=name;bar.append(b)}
+  else bar.append(button(name,()=>browse(parts.slice(0,i).join('/'))));
+ });
+}
+async function listing(path,signal){
+ const r=await fetch(route('list',path),{signal,cache:'no-store'});
+ if(!r.ok)throw Error(await r.text());
+ const entries=await r.json();
+ return entries.sort((a,b)=>Number(b.dir)-Number(a.dir)||a.name.localeCompare(b.name,document.documentElement.lang,{numeric:true}));
+}
+function empty(s){const p=document.createElement('p');p.className='empty';p.textContent=s;el('list').append(p)}
+async function browse(path,note=''){
+ if(busy)return;
+ const signal=stopReads();
+ searching=false;searchPending=false;selected.clear();folderItems=[];results=[];current=path;updateSelection();crumbs();el('query').value='';el('endSearch').hidden=true;
+ el('moreResults').hidden=true;el('list').replaceChildren();message(t('正在读取目录…',"Loading folder…"));clip();
+ try{
+  const entries=await listing(path,signal);
+  if(signal.aborted)return;
+  folderItems=entries.map(entry=>({entry,path:join(path,entry.name)}));
+  for(const item of folderItems)addRow(item.entry,item.path);
+  updateSelection();
+  if(!entries.length)empty(t('空目录',"Empty folder"));
+  message(note);
+ }catch(err){if(!signal.aborted)message(err.message)}
+}
+function addRow(e,path){
+ const row=document.createElement('div');row.className='row';
+ const type=document.createElement('span');type.className='type';type.textContent=e.dir?'DIR':'FILE';
+ const box=document.createElement('input');box.type='checkbox';box.dataset.path=path;
+ box.setAttribute('aria-label',t('选择 ',"Select ")+path);box.checked=selected.has(path);
+ box.onchange=()=>{if(box.checked)selected.set(path,{entry:e,path});else selected.delete(path);updateSelection()};
+ const cell=document.createElement('div');cell.className='entry';
+ let name;
+ if(e.dir)name=button(e.name,()=>browse(path),'name');
+ else{name=document.createElement('a');name.textContent=e.name;name.className='name';name.href=route('file',path);name.download=e.name}
+ cell.append(name);
+ if(searching){const s=document.createElement('span');s.className='sub';s.textContent='/'+parent(path);cell.append(s)}
+ const size=document.createElement('span');size.className='size';
+ if(!e.dir)size.textContent=e.size<1024?e.size+' B':e.size<1048576?(e.size/1024).toFixed(1)+' KiB':(e.size/1048576).toFixed(1)+' MiB';
+ const more=button('···',()=>{
+  if(busy)return;
+  const was=row.querySelector('.menu');closeMenu();if(was)return;
+  const menu=document.createElement('div');menu.className='menu';
+  function option(s,fn,cls=''){menu.append(button(s,()=>{closeMenu();fn()},cls))}
+  if(searching)option(t('打开所在目录',"Open containing folder"),()=>browse(parent(path)));
+  option(t('重命名',"Rename"),()=>renameItem(path,e.name));
+  option(t('移动到…',"Move to…"),()=>pick('move',[{entry:e,path}]));
+  option(t('复制到…',"Copy to…"),()=>pick('copy',[{entry:e,path}]));
+  option(t('删除',"Delete"),()=>removeItems([{entry:e,path}]),'danger');row.append(menu);
+ },'more');more.setAttribute('aria-label',e.name+t(' 的操作'," actions"));row.append(box,type,cell,size,more);el('list').append(row);
+}
+function showResults(){
+ const end=Math.min(results.length,shown+80);
+ for(;shown<end;shown++)addRow(results[shown].entry,results[shown].path);
+ el('moreResults').hidden=shown>=results.length;
+}
+el('moreResults').onclick=showResults;
+el('find').onsubmit=async event=>{
+ event.preventDefault();
+ const q=el('query').value.trim().toLocaleLowerCase();if(!q||busy)return;
+ const signal=stopReads();searching=true;searchPending=true;selected.clear();results=[];shown=0;clip();updateSelection();
+ el('endSearch').hidden=false;el('list').replaceChildren();el('moreResults').hidden=true;
+ const pending=[current];let skipped=0;
+ try{
+  while(pending.length){
+   const dir=pending.pop();message(t('搜索中 · 已找到 ',"Searching · found ")+results.length+t(' 项'," items"));
+   let entries;
+   try{entries=await listing(dir,signal)}catch(err){if(signal.aborted)return;if(dir===current)throw err;skipped++;continue}
+   if(signal.aborted)return;
+   for(const e of entries){
+    const path=join(dir,e.name);
+    if(e.dir)pending.push(path);
+    if(e.name.toLocaleLowerCase().includes(q))results.push({entry:e,path});
+   }
+   if(shown<80)showResults();
+   el('moreResults').hidden=shown>=results.length;
+  }
+  el('moreResults').hidden=shown>=results.length;
+  if(!results.length)empty(t('没有匹配的文件或目录',"No matching files or folders"));
+  message(t('找到 ',"Found ")+results.length+t(' 项'," items")+(skipped?' · '+skipped+t(' 个目录读取失败'," folders could not be read"):''));
+ }catch(err){if(!signal.aborted)message(err.message)}
+ finally{if(!signal.aborted){searchPending=false;updateSelection()}}
+};
+el('endSearch').onclick=()=>browse(current);
+function ask(title,detail,initial,action,danger=false){
+ const d=el('dialog'),v=el('value');el('title').textContent=title;el('detail').textContent=detail;
+ v.hidden=initial===null;v.required=!v.hidden;v.value=initial??'';
+ el('confirm').textContent=action;el('confirm').className=danger?'danger':'primary';d.returnValue='';
+ return new Promise(resolve=>{
+  function finish(value){d.close();resolve(value)}
+  el('dismiss').onclick=()=>finish(null);
+  d.oncancel=e=>{e.preventDefault();finish(null)};
+  el('dialogForm').onsubmit=e=>{e.preventDefault();finish(v.hidden?true:v.value)};
+  d.showModal();if(!v.hidden){v.focus();v.select()}else el('dismiss').focus();
+ });
+}
+function valid(name){
+ if(!name||name==='.'||name==='..'||/[\\/:*?"<>|\x00-\x1f\x7f]/.test(name)||/^[ ]|[. ]$/.test(name)||new TextEncoder().encode(name).length>255){
+  message(t('名称无效，请使用单个文件或目录名',"Enter a valid file or folder name"));return false;
+ }
+ return true;
+}
+function clip(){
+ el('clip').hidden=!clipboard||searching;
+ if(!clipboard)return;
+ const verb=clipboard.op==='copy'?t('复制',"Copy"):t('移动',"Move");
+ const items=clipboard.items;
+ el('clipText').textContent=verb+(items.length===1?'「'+items[0].entry.name+'」':items.length+t(' 项'," items"))+' → /'+current;
+ el('paste').textContent=verb+t('到这里'," here");
+}
+function pick(op,items){clipboard={op,items};browse(searching&&items.length===1?parent(items[0].path):current)}
+el('cancelClip').onclick=()=>{clipboard=null;clip()};
+async function request(op,path,body){
+ const r=await fetch(route(op,path),{method:'POST',headers:{'X-Zomzz-Action':'1'},body});
+ if(!r.ok)throw Error((await r.text())||t('操作失败',"Operation failed"));
+}
+async function change(work){
+ if(busy)return;
+ busy=true;stopReads();document.querySelector('main').inert=true;
+ let note;
+ try{note=await work()}catch(err){note=err.message}
+ finally{busy=false;document.querySelector('main').inert=false;await browse(current,note)}
+}
+el('paste').onclick=async()=>{
+ if(!clipboard||busy)return;
+ const {op,items}=clipboard;
+ let singleName=items[0].entry.name;
+ if(items.length===1&&parent(items[0].path)===current){
+  if(op==='move'){message(t('已经位于此目录',"Already in this folder"));return}
+  singleName=await ask(t('复制到当前目录',"Copy to this folder"),t('为副本指定一个新名称',"Choose a name for the copy"),copyName(items[0].entry),t('复制',"Copy"));
+  if(singleName===null||!valid(singleName))return;
+ }
+ await change(async()=>{
+  const failures=[];let done=0,skipped=0;
+  for(const item of items){
+   const {entry,path}=item,same=parent(path)===current;
+   if(same&&op==='move'){skipped++;continue}
+   const name=items.length===1?singleName:same?copyName(entry):entry.name;
+   message(t('正在',"In progress: ")+(op==='copy'?t('复制',"Copy"):t('移动',"Move"))+' '+entry.name+'…');
+   try{await request(op,path,join(current,name));done++}
+   catch(err){failures.push({item,why:err.message})}
+  }
+  clipboard=failures.length?{op,items:failures.map(f=>f.item)}:null;
+  return summary(op==='copy'?t('已复制',"Copied"):t('已移动',"Moved"),done,failures)+(skipped?' · '+skipped+t(' 项已在当前目录'," items already in this folder"):'');
+ });
+};
+function copyName(entry){
+ const i=entry.dir?-1:entry.name.lastIndexOf('.');
+ return i>0?entry.name.slice(0,i)+t(' - 副本'," - copy")+entry.name.slice(i):entry.name+t(' - 副本'," - copy");
+}
+function summary(verb,done,failures){
+ if(!failures.length)return verb+' '+done+t(' 项'," items");
+ return verb+' '+done+t(' 项 · '," items · ")+failures.length+t(' 项失败 · /'," failed · /")+failures[0].item.path+' · '+failures[0].why;
+}
+el('mkdir').onclick=async()=>{
+ const name=await ask(t('新建目录',"New folder"),t('位置 /',"Location /")+current,'',t('创建',"Create"));if(name===null||!valid(name))return;
+ await change(async()=>{await request('mkdir',join(current,name));return t('已创建 ',"Created ")+name});
+};
+async function renameItem(path,old){
+ const name=await ask(t('重命名',"Rename"),'/'+path,old,t('保存',"Save"));if(name===null||name===old||!valid(name))return;
+ await change(async()=>{await request('move',path,join(parent(path),name));return t('已重命名为 ',"Renamed to ")+name});
+}
+async function removeItems(items){
+ const title=items.length===1?(items[0].entry.dir?t('删除目录及全部内容？',"Delete this folder and all contents?"):t('删除文件？',"Delete this file?")):t('删除这 ',"Delete these ")+items.length+t(' 项？'," items?");
+ const paths=items.slice(0,3).map(i=>'/'+i.path).join('、')+(items.length>3?t(' 等'," and others"):'');
+ const note=items.length>1&&items.some(i=>i.entry.dir)?t('。所选目录中的全部内容也将删除。',". All contents of selected folders will be deleted."):'';
+ if(!await ask(title,paths+note,null,t('删除',"Delete"),true))return;
+ await change(async()=>{
+  let done=0;const failures=[];
+  for(const item of items){
+   message(t('正在删除 /',"Deleting /")+item.path+'…');
+   try{await request('delete',item.path);done++}catch(err){failures.push({item,why:err.message})}
+  }
+  return summary(t('已删除',"Deleted"),done,failures);
+ });
+}
+function rate(bytesPerSecond){
+ return bytesPerSecond>=1e6?(bytesPerSecond/1e6).toFixed(2)+' MB/s':(bytesPerSecond/1000).toFixed(1)+' kB/s';
+}
+function quantity(n){
+ return n>=1e6?(n/1e6).toFixed(2)+' MB':n>=1000?(n/1000).toFixed(1)+' kB':n+' B';
+}
+async function sendFile(file,index,count){
+ const xhr=new XMLHttpRequest();
+ xhr.open('POST',route('upload',join(current,file.name)));
+ xhr.setRequestHeader('X-Zomzz-Upload','1');
+ let sent=0,previous=0,at=performance.now(),waiting=false;
+ const panel=el('meter');
+ el('uploadTitle').textContent=t('上传 ',"Upload ")+index+' / '+count+' · '+file.name;
+ el('speed').textContent=t('正在发送…',"Sending…");
+ function draw(){
+  const percent=waiting?100:file.size?Math.floor(100*sent/file.size):0;
+  el('bar').value=percent;el('percent').textContent=percent+'%';
+  el('sentBytes').textContent=quantity(sent)+' / '+quantity(file.size);
+ }
+ function awaitCard(){
+  waiting=true;sent=file.size;draw();el('speed').textContent=t('等待设备写卡确认…',"Waiting for SD card write…");
+ }
+ xhr.upload.onprogress=e=>{
+  sent=Math.min(e.loaded,file.size);
+  if(sent===file.size)awaitCard();else draw();
+ };
+ xhr.upload.onload=awaitCard;
+ draw();panel.hidden=false;
+ const timer=setInterval(()=>{
+  if(waiting)return;
+  const now=performance.now();
+  if(now>at)el('speed').textContent=t('发送 ',"Sending ")+rate((sent-previous)*1000/(now-at));
+  previous=sent;at=now;
+ },750);
+ try{
+  await new Promise((resolve,reject)=>{
+   xhr.onload=()=>xhr.status>=200&&xhr.status<300?resolve():reject(Error(xhr.responseText||t('设备拒绝上传',"Upload rejected")));
+   xhr.onerror=()=>reject(Error(t('网络中断，请检查设备连接',"Connection lost. Check the device")));
+   xhr.onabort=()=>reject(Error(t('上传已取消',"Upload cancelled")));
+   xhr.send(file);
+  });
+ }finally{clearInterval(timer);panel.hidden=true}
+}
+el('upload').onclick=()=>el('files').click();
+el('files').onchange=async e=>{
+ const files=Array.from(e.target.files);e.target.value='';if(!files.length)return;
+ await change(async()=>{
+  const started=performance.now();
+  let done=0,bytes=0;
+  for(const file of files){
+   message('');
+   try{await sendFile(file,done+1,files.length)}catch(err){throw Error(t('已上传 ',"Uploaded ")+done+t(' 项 · '," items · ")+file.name+' · '+err.message)}
+   done++;bytes+=file.size;
+  }
+  const seconds=(performance.now()-started)/1000;
+  return t('已上传 ',"Uploaded ")+done+t(' 个文件'," files")+(seconds>0&&bytes?t(' · 平均 '," · average ")+rate(bytes/seconds):'');
+ });
+};
+browse('');
+</script>
+</html>

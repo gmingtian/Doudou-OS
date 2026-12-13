@@ -1,0 +1,26 @@
+.pio/
+build/
+sdkconfig
+sdkconfig.*
+!sdkconfig.defaults
+managed_components/
+
+# Local backups, builds and samples
+.DS_Store
+*.bin
+*.elf
+*.map
+*.log
+*.zip
+/firmware/
+/test-audio/
+/player-preview.png
+/zomzz-boot.gif
+/TF/*
+!/TF/Radio/
+/TF/Radio/*
+!/TF/Radio/stations.m3u
+/UI/*
+!/UI/Doudou-033.png
+!/UI/DAC-small.png
+!/UI/Doudou-OS-开机动画.gif
