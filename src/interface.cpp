@@ -597,7 +597,10 @@ static void display_view(const PlayerView &v,int batt,unsigned tick)
     } else if (v.page==DEVICE_INFO) {
         if (v.memory_info) {
             snprintf(s,sizeof s,ui_tr("可用 %u   最大块 %u KiB"),v.heap_free,v.heap_largest);label(8,28,s,white);
-            snprintf(s,sizeof s,ui_tr("最低可用 %u KiB"),v.heap_low);label(8,48,s,muted);
+            if (!v.usb && (v.pcm_capacity_kib || !v.paused || v.radio_source))
+                snprintf(s,sizeof s,ui_tr("最低 %u   PCM %u/%u KiB"),v.heap_low,(unsigned)v.pcm_kib,(unsigned)v.pcm_capacity_kib);
+            else snprintf(s,sizeof s,ui_tr("最低可用 %u KiB"),v.heap_low);
+            label(8,48,s,muted);
             snprintf(s,sizeof s,ui_tr("TF %u KiB   缓存 %u KiB"),v.swap_kib,v.swap_resident_kib);label(8,69,s,teal);
             snprintf(s,sizeof s,ui_tr("读入 %u   换出 %u 页"),v.swap_in,v.swap_out);label(8,90,s,white);
             label(8,115,v.location[0]?v.location:ui_tr("Tab 设备信息   Esc 返回"),muted,224);

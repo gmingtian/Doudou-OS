@@ -299,7 +299,12 @@ typedef struct
     float mdct_overlap[2][9*32], qmf_state[15*2*32];
     int reserv, free_format_bytes;
     drmp3_uint8 header[4], reserv_buf[511];
+#ifdef DRMP3_SPLIT_SCRATCH
+    /* The high level decoder owns this allocation. Low level callers supply it. */
+    drmp3dec_scratch* scratch;
+#else
     drmp3dec_scratch scratch;
+#endif
 } drmp3dec;
 
 /* Initializes a low level decoder. */
@@ -416,7 +421,11 @@ typedef struct
     drmp3_uint32 mp3FrameSampleRate;    /* The sample rate of the currently loaded MP3 frame. Internal use only. */
     drmp3_uint32 pcmFramesConsumedInMP3Frame;
     drmp3_uint32 pcmFramesRemainingInMP3Frame;
-    drmp3_uint8 pcmFrames[sizeof(float)*DRMP3_MAX_SAMPLES_PER_FRAME];  /* <-- Multipled by sizeof(float) to ensure there's enough room for DR_MP3_FLOAT_OUTPUT. */
+#if defined(DRMP3_SPLIT_SCRATCH) && !defined(DR_MP3_FLOAT_OUTPUT)
+    drmp3_uint8 pcmFrames[sizeof(drmp3_int16)*DRMP3_MAX_SAMPLES_PER_FRAME];
+#else
+    drmp3_uint8 pcmFrames[sizeof(float)*DRMP3_MAX_SAMPLES_PER_FRAME];
+#endif
     drmp3_uint64 currentPCMFrame;       /* The current PCM frame, globally. */
     drmp3_uint64 streamCursor;          /* The current byte the decoder is sitting on in the raw stream. */
     drmp3_uint64 streamLength;          /* The length of the stream in bytes, excluding recognized trailing tags. dr_mp3 will not read beyond this. */
@@ -2345,7 +2354,12 @@ DRMP3_API int drmp3dec_decode_frame(drmp3dec *dec, const drmp3_uint8 *mp3, int m
     const drmp3_uint8 *hdr;
     drmp3_bs bs_frame[1];
 
-    DRMP3_ZERO_MEMORY(dec->scratch.ist_pos, sizeof(dec->scratch.ist_pos));
+#ifdef DRMP3_SPLIT_SCRATCH
+    drmp3dec_scratch* work = dec->scratch;
+#else
+    drmp3dec_scratch* work = &dec->scratch;
+#endif
+    DRMP3_ZERO_MEMORY(work->ist_pos, sizeof(work->ist_pos));
 
     info->layer = 0;
 
@@ -2360,6 +2374,10 @@ DRMP3_API int drmp3dec_decode_frame(drmp3dec *dec, const drmp3_uint8 *mp3, int m
     if (!frame_size)
     {
         DRMP3_ZERO_MEMORY(dec, sizeof(drmp3dec));
+#ifdef DRMP3_SPLIT_SCRATCH
+        dec->scratch = work;
+        DRMP3_ZERO_MEMORY(work, sizeof(*work));
+#endif
         i = drmp3d_find_frame(mp3, mp3_bytes, &dec->free_format_bytes, &frame_size);
         if (!frame_size || i + frame_size > mp3_bytes)
         {
@@ -2384,23 +2402,23 @@ DRMP3_API int drmp3dec_decode_frame(drmp3dec *dec, const drmp3_uint8 *mp3, int m
 
     if (info->layer == 3)
     {
-        int main_data_begin = drmp3_L3_read_side_info(bs_frame, dec->scratch.gr_info, hdr);
+        int main_data_begin = drmp3_L3_read_side_info(bs_frame, work->gr_info, hdr);
         if (main_data_begin < 0 || bs_frame->pos > bs_frame->limit)
         {
             drmp3dec_init(dec);
             return 0;
         }
-        success = drmp3_L3_restore_reservoir(dec, bs_frame, &dec->scratch, main_data_begin);
+        success = drmp3_L3_restore_reservoir(dec, bs_frame, work, main_data_begin);
         if (success && pcm != NULL)
         {
             for (igr = 0; igr < (DRMP3_HDR_TEST_MPEG1(hdr) ? 2 : 1); igr++, pcm = DRMP3_OFFSET_PTR(pcm, sizeof(drmp3d_sample_t)*576*info->channels))
             {
-                DRMP3_ZERO_MEMORY(dec->scratch.grbuf, sizeof(dec->scratch.grbuf));
-                drmp3_L3_decode(dec, &dec->scratch, dec->scratch.gr_info + igr*info->channels, info->channels);
-                drmp3d_synth_granule(dec->qmf_state, dec->scratch.grbuf[0], 18, info->channels, (drmp3d_sample_t*)pcm, dec->scratch.syn[0]);
+                DRMP3_ZERO_MEMORY(work->grbuf, sizeof(work->grbuf));
+                drmp3_L3_decode(dec, work, work->gr_info + igr*info->channels, info->channels);
+                drmp3d_synth_granule(dec->qmf_state, work->grbuf[0], 18, info->channels, (drmp3d_sample_t*)pcm, work->syn[0]);
             }
         }
-        drmp3_L3_save_reservoir(dec, &dec->scratch);
+        drmp3_L3_save_reservoir(dec, work);
     } else
     {
 #ifdef DR_MP3_ONLY_MP3
@@ -2414,15 +2432,15 @@ DRMP3_API int drmp3dec_decode_frame(drmp3dec *dec, const drmp3_uint8 *mp3, int m
 
         drmp3_L12_read_scale_info(hdr, bs_frame, sci);
 
-        DRMP3_ZERO_MEMORY(dec->scratch.grbuf, sizeof(dec->scratch.grbuf));
+        DRMP3_ZERO_MEMORY(work->grbuf, sizeof(work->grbuf));
         for (i = 0, igr = 0; igr < 3; igr++)
         {
-            if (12 == (i += drmp3_L12_dequantize_granule(dec->scratch.grbuf[0] + i, bs_frame, sci, info->layer | 1)))
+            if (12 == (i += drmp3_L12_dequantize_granule(work->grbuf[0] + i, bs_frame, sci, info->layer | 1)))
             {
                 i = 0;
-                drmp3_L12_apply_scf_384(sci, sci->scf + igr, dec->scratch.grbuf[0]);
-                drmp3d_synth_granule(dec->qmf_state, dec->scratch.grbuf[0], 12, info->channels, (drmp3d_sample_t*)pcm, dec->scratch.syn[0]);
-                DRMP3_ZERO_MEMORY(dec->scratch.grbuf, sizeof(dec->scratch.grbuf));
+                drmp3_L12_apply_scf_384(sci, sci->scf + igr, work->grbuf[0]);
+                drmp3d_synth_granule(dec->qmf_state, work->grbuf[0], 12, info->channels, (drmp3d_sample_t*)pcm, work->syn[0]);
+                DRMP3_ZERO_MEMORY(work->grbuf, sizeof(work->grbuf));
                 pcm = DRMP3_OFFSET_PTR(pcm, sizeof(drmp3d_sample_t)*384*info->channels);
             }
             if (bs_frame->pos > bs_frame->limit)
@@ -2511,7 +2529,9 @@ DRMP3_API void drmp3dec_f32_to_s16(const float *in, drmp3_int16 *out, size_t num
 #define DRMP3_SEEK_LEADING_MP3_FRAMES   16
 #endif
 
+#ifndef DRMP3_MIN_DATA_CHUNK_SIZE
 #define DRMP3_MIN_DATA_CHUNK_SIZE   16384
+#endif
 
 /* The size in bytes of each chunk of data to read from the MP3 stream. minimp3 recommends at least 16K, but in an attempt to reduce data movement I'm making this slightly larger. */
 #ifndef DRMP3_DATA_CHUNK_SIZE
@@ -3281,6 +3301,13 @@ static drmp3_bool32 drmp3_init_internal(drmp3* pMP3, drmp3_read_proc onRead, drm
     Decode the first frame to confirm that it is indeed a valid MP3 stream. Note that it's possible the first frame
     is actually a Xing/LAME/VBRI header. If this is the case we need to skip over it.
     */
+#ifdef DRMP3_SPLIT_SCRATCH
+    pMP3->decoder.scratch = (drmp3dec_scratch*)drmp3__malloc_from_callbacks(sizeof(drmp3dec_scratch), &pMP3->allocationCallbacks);
+    if (pMP3->decoder.scratch == NULL) {
+        drmp3__free_from_callbacks(pMP3->pData, &pMP3->allocationCallbacks);
+        return DRMP3_FALSE;
+    }
+#endif
     firstFramePCMFrameCount = drmp3_decode_next_frame_ex(pMP3, (drmp3d_sample_t*)pMP3->pcmFrames, &firstFrameInfo, &pFirstFrameData);
     if (firstFramePCMFrameCount > 0) {
         DRMP3_ASSERT(pFirstFrameData != NULL);
@@ -3446,6 +3473,9 @@ static drmp3_bool32 drmp3_init_internal(drmp3* pMP3, drmp3_read_proc onRead, drm
         #endif
     } else {
         /* Not a valid MP3 stream. */
+#ifdef DRMP3_SPLIT_SCRATCH
+        drmp3__free_from_callbacks(pMP3->decoder.scratch, &pMP3->allocationCallbacks);
+#endif
         drmp3__free_from_callbacks(pMP3->pData, &pMP3->allocationCallbacks);    /* The call above may have allocated memory. Need to make sure it's freed before aborting. */
         return DRMP3_FALSE;
     }
@@ -4261,6 +4291,9 @@ DRMP3_API void drmp3_uninit(drmp3* pMP3)
     }
 #endif
 
+#ifdef DRMP3_SPLIT_SCRATCH
+    drmp3__free_from_callbacks(pMP3->decoder.scratch, &pMP3->allocationCallbacks);
+#endif
     drmp3__free_from_callbacks(pMP3->pData, &pMP3->allocationCallbacks);
 }
 

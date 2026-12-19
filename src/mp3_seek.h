@@ -3,7 +3,7 @@
 // Private to track.c, which includes the dr_mp3 implementation. A point is
 // the byte position of an MPEG frame, counted after ID3 and Xing/Info.
 // Keep 1 KiB of points. Double the spacing for long recordings.
-enum { MP3_POINTS=256, MP3_PREROLL=DRMP3_SEEK_LEADING_MP3_FRAMES };
+enum { MP3_POINTS=256, MP3_SPACING=64, MP3_PREROLL=DRMP3_SEEK_LEADING_MP3_FRAMES };
 typedef struct {
     uint32_t offsets[MP3_POINTS], spacing, indexed, frontier, spf;
     // A scan borrows the decoder's compressed read-ahead, never its PCM.
@@ -15,7 +15,7 @@ typedef struct {
 static void mp3_index_init(Mp3Index *idx,const drmp3 *d)
 {
     memset(idx,0,sizeof *idx);
-    idx->spacing=64;
+    idx->spacing=MP3_SPACING;
     idx->spf=d->sampleRate>=32000?1152:576;
     idx->disabled=d->streamLength>UINT32_MAX || d->streamStartOffset>=d->streamLength;
     idx->offsets[0]=idx->frontier=(uint32_t)d->streamStartOffset;
@@ -59,6 +59,14 @@ static bool mp3_cancel_scan(Mp3Index *idx,drmp3 *d)
     return true;
 }
 
+static uint32_t mp3_frame_size(const uint8_t *h,const drmp3 *d,uint32_t byte)
+{
+    if (!drmp3_hdr_valid(h) || DRMP3_HDR_GET_LAYER(h)!=1 ||
+        drmp3_hdr_sample_rate_hz(h)!=d->sampleRate || DRMP3_HDR_IS_FREE_FORMAT(h)) return 0;
+    uint32_t size=drmp3_hdr_frame_bytes(h,0)+drmp3_hdr_padding(h);
+    return size>=4 && size<=d->streamLength-byte?size:0;
+}
+
 // At most one sequential window per player loop. Check every frame size,
 // including padding, rather than assuming a constant bitrate or a precise TOC.
 static bool mp3_scan_step(Mp3Index *idx,drmp3 *d,uint64_t native)
@@ -91,10 +99,8 @@ static bool mp3_scan_step(Mp3Index *idx,drmp3 *d,uint64_t native)
         (bytes && d->onRead(d->pUserData,d->pData,bytes)!=bytes)) goto invalid;
     while (idx->frame<goal && idx->byte-start+4<=bytes) {
         const uint8_t *h=d->pData+(idx->byte-start);
-        if (!drmp3_hdr_valid(h) || DRMP3_HDR_GET_LAYER(h)!=1 ||
-            drmp3_hdr_sample_rate_hz(h)!=d->sampleRate || DRMP3_HDR_IS_FREE_FORMAT(h)) goto invalid;
-        uint32_t size=drmp3_hdr_frame_bytes(h,0)+drmp3_hdr_padding(h);
-        if (size<4 || size>d->streamLength-idx->byte) goto invalid;
+        uint32_t size=mp3_frame_size(h,d,idx->byte);
+        if (!size) goto invalid;
         idx->warm[idx->frame%MP3_PREROLL]=idx->byte;
         idx->byte+=size;
         idx->frame++;

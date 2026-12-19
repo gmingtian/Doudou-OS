@@ -88,9 +88,8 @@ char read_key(bool volume_gestures,bool home_navigation)
 }
 
 static int16_t speaker_blocks[3][SPEAKER_BLOCK_FRAMES];
-static int16_t speaker_mono_scratch[SPEAKER_BLOCK_FRAMES];
 static int slot;
-static bool configured=false;
+static bool configured=false,feeder_attempted=false;
 static unsigned last_volume=101;
 static std::atomic<unsigned> target_volume{0};
 static std::atomic<bool> spk_paused{false};
@@ -98,6 +97,7 @@ static std::atomic<bool> feeder_exit{false};
 static std::atomic<bool> feeder_busy{false};
 static std::atomic<uint32_t> stop_gen{0};
 static StreamBufferHandle_t speaker_ring=nullptr;
+static size_t ring_bytes;
 static SemaphoreHandle_t feeder_wake=nullptr;
 static SemaphoreHandle_t feeder_mutex=nullptr;
 static SemaphoreHandle_t feeder_exited=nullptr;
@@ -117,15 +117,6 @@ static void apply_speaker_volume(unsigned volume)
     if (mixer>207.0f) mixer=207.0f+(mixer-207.0f)*0.5f;
     M5.Speaker.setChannelVolume(0,std::lround(mixer));
     last_volume=volume;
-}
-
-static size_t choose_ring_bytes()
-{
-    size_t largest=heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
-    if (largest>=96*1024) return 32768; // ~341 ms mono @ 48 kHz
-    if (largest>=64*1024) return 16384; // ~170 ms mono @ 48 kHz
-    if (largest>=40*1024) return 8192;  // ~85 ms mono @ 48 kHz
-    return 0;
 }
 
 static void speaker_feeder(void *)
@@ -197,6 +188,7 @@ static void destroy_feeder()
         feeder_handle=nullptr;
     }
     if (speaker_ring) {vStreamBufferDelete(speaker_ring);speaker_ring=nullptr;}
+    ring_bytes=0;
     if (feeder_wake) {vSemaphoreDelete(feeder_wake);feeder_wake=nullptr;}
     if (feeder_mutex) {vSemaphoreDelete(feeder_mutex);feeder_mutex=nullptr;}
     if (feeder_exited) {vSemaphoreDelete(feeder_exited);feeder_exited=nullptr;}
@@ -207,34 +199,39 @@ static void destroy_feeder()
 static void start_feeder()
 {
     if (speaker_ring || feeder_handle) return;
-    size_t bytes=choose_ring_bytes();
-    if (!bytes) {
-        ESP_LOGW("board_audio","low heap, using direct speaker mode");
-        return;
-    }
-    speaker_ring=xStreamBufferCreate(bytes,sizeof(int16_t));
-    feeder_wake=xSemaphoreCreateBinary();
-    feeder_mutex=xSemaphoreCreateMutex();
-    feeder_exited=xSemaphoreCreateBinary();
-    if (!speaker_ring || !feeder_wake || !feeder_mutex || !feeder_exited) {
-        destroy_feeder();
-        return;
-    }
-    feeder_exit.store(false,std::memory_order_release);
-    if (xTaskCreatePinnedToCore(speaker_feeder,"spk_feed",3072,nullptr,3,&feeder_handle,0)!=pdPASS) {
+    const unsigned caps=MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT;
+    size_t available=heap_caps_get_free_size(caps);
+    size_t largest=heap_caps_get_largest_free_block(caps);
+    // Only the stream and its header must fit in one allocation. Budget
+    // separately for the task, its locks and headroom for UI and TF reads.
+    constexpr size_t overhead=8*1024;
+    constexpr size_t minimum=2*SPEAKER_BLOCK_FRAMES*sizeof(int16_t);
+    for (size_t bytes=32*1024;bytes>=minimum;bytes/=2) {
+        if (available<2*bytes+overhead || largest<bytes+1+sizeof(StaticStreamBuffer_t)) continue;
+        speaker_ring=xStreamBufferCreate(bytes,sizeof(int16_t));
+        if (!speaker_ring) continue;
+        feeder_wake=xSemaphoreCreateBinary();
+        feeder_mutex=xSemaphoreCreateMutex();
+        feeder_exited=xSemaphoreCreateBinary();
+        if (feeder_wake && feeder_mutex && feeder_exited &&
+            xTaskCreatePinnedToCore(speaker_feeder,"spk_feed",3072,nullptr,3,&feeder_handle,0)==pdPASS) {
+            ring_bytes=bytes;
+            ESP_LOGI("board_audio","speaker ring=%u bytes (~%u ms), free=%u largest=%u before allocation",
+                     (unsigned)bytes,(unsigned)(bytes/96),(unsigned)available,(unsigned)largest);
+            return;
+        }
         feeder_handle=nullptr;
         destroy_feeder();
-        return;
     }
-    ESP_LOGI("board_audio","speaker ring=%u bytes (~%u ms)",
-             (unsigned)bytes,(unsigned)(bytes/96));
+    ESP_LOGW("board_audio","direct speaker mode, free=%u largest=%u",
+             (unsigned)available,(unsigned)largest);
 }
 
 void speaker_release()
 {
     destroy_feeder();
     M5.Speaker.end();
-    configured=false;
+    configured=feeder_attempted=false;
     last_volume=101;
 }
 static bool configure_speaker()
@@ -256,7 +253,6 @@ static bool configure_speaker()
     ESP_LOGI("board_audio","DAC trim %s (register 0x%02x), dma=%ux%u prio=%u",
              confirmed?"confirmed":"using mixer fallback",actual,
              (unsigned)cfg.dma_buf_len,(unsigned)cfg.dma_buf_count,(unsigned)cfg.task_priority);
-    start_feeder();
     configured=true;
     return true;
 }
@@ -275,6 +271,7 @@ size_t speaker_buffered_frames()
 {
     return speaker_ring ? xStreamBufferBytesAvailable(speaker_ring)/sizeof(int16_t) : 0;
 }
+size_t speaker_buffer_bytes() {return ring_bytes;}
 void speaker_pause(bool paused)
 {
     bool prev=spk_paused.exchange(paused,std::memory_order_acq_rel);
@@ -287,15 +284,23 @@ void speaker_pause(bool paused)
         xSemaphoreGive(feeder_wake);
     }
 }
-bool speaker_play(const int16_t *stereo, size_t frames, unsigned volume)
+bool speaker_play(int16_t *stereo, size_t frames, unsigned volume)
 {
     if (frames>SPEAKER_BLOCK_FRAMES || !configure_speaker()) return false;
+    // A key click may start I2S before track_open. Allocate only after
+    // opening the decoder. A failed attempt can retry after a stop.
+    if (!feeder_attempted) {
+        feeder_attempted=true;
+        start_feeder();
+    }
     target_volume.store(volume,std::memory_order_relaxed);
     if (speaker_ring) {
+        // The player is done with this block. Downmix in place before
+        // copying to the ring, saving one permanent mono scratch buffer.
         for (size_t n=0;n<frames;n++)
-            speaker_mono_scratch[n]=((int32_t)stereo[2*n]+stereo[2*n+1])/2;
+            stereo[n]=((int32_t)stereo[2*n]+stereo[2*n+1])/2;
         size_t bytes=frames*sizeof(int16_t);
-        size_t sent=xStreamBufferSend(speaker_ring,speaker_mono_scratch,bytes,0);
+        size_t sent=xStreamBufferSend(speaker_ring,stereo,bytes,0);
         if (sent && feeder_wake) xSemaphoreGive(feeder_wake);
         return sent==bytes;
     }
@@ -311,6 +316,7 @@ void speaker_stop()
     if (feeder_mutex) xSemaphoreTake(feeder_mutex,portMAX_DELAY);
     stop_gen.fetch_add(1,std::memory_order_acq_rel);
     if (speaker_ring) xStreamBufferReset(speaker_ring);
+    else feeder_attempted=false;
     M5.Speaker.stop(0);
     if (feeder_mutex) xSemaphoreGive(feeder_mutex);
 }

@@ -367,8 +367,23 @@ static void open_song(void)
     if (!swap_compact()) ESP_LOGW("player","TF swap unavailable; keeping catalogue in RAM");
     ESP_LOGI("player","open %s; heap=%u largest=%u",current_name,
              (unsigned)esp_get_free_heap_size(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    if (track_open(path)) {notice=NULL;history_pending=true;}
-    else { paused=true; notice="曲目解码失败"; }
+    bool opened=track_open(path);
+    if (!opened && track_open_error()==TRACK_OPEN_MEMORY) {
+        // Radio or the previous track can still own the optional output ring.
+        // Release it once, and let the idle tasks reclaim deleted task stacks.
+        ESP_LOGW("player","decoder memory low, releasing speaker and retrying");
+        speaker_release();
+        vTaskDelay(pdMS_TO_TICKS(5));
+        opened=track_open(path);
+    }
+    if (opened) {notice=NULL;history_pending=true;}
+    else {
+        paused=true;
+        notice=track_open_error()==TRACK_OPEN_MEMORY?"解码内存不足":
+               track_open_error()==TRACK_OPEN_FILE?"曲目文件打开失败":"曲目格式不支持或损坏";
+        ESP_LOGE("player","%s: %s, heap=%u largest=%u",notice,path,
+                 (unsigned)esp_get_free_heap_size(),(unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
     ESP_LOGI("player","decoder %s; volume=%d output=%s",track_loaded()?"open":"failed",output_volume(),use_usb?"usb":"board");
 }
 
@@ -899,9 +914,11 @@ static void radio_tick(void)
         radio_join_start=now;
         return;
     }
-    // A terminal failure retains the station, never a live network or decoder.
+    // The local decoder must not compete with the station's output queue.
+    // Keep it only for the automatic retry / station switch above.
     network_transfer_power(false);
     radio_http_release();
+    speaker_release();
     if(!network_enable(false))radio_message="无线关闭失败";
     if(use_usb)size_usb_buffer(false);
     network_read(&net);
@@ -1103,6 +1120,10 @@ static void extra_view(PlayerView *v)
         v->heap_free=heap_caps_get_free_size(caps)/1024;
         v->heap_largest=heap_caps_get_largest_free_block(caps)/1024;
         v->heap_low=heap_caps_get_minimum_free_size(caps)/1024;
+        if (!use_usb) {
+            v->pcm_kib=speaker_buffered_frames()*sizeof(int16_t)/1024;
+            v->pcm_capacity_kib=speaker_buffer_bytes()/1024;
+        }
         SwapStats stats;swap_stats(&stats);v->memory_info=memory_info;
         v->swap_in=stats.reads;v->swap_out=stats.writes;v->swap_kib=stats.disk_kib;
         v->swap_resident_kib=stats.resident_kib;

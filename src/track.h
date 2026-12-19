@@ -5,6 +5,8 @@
 #include <stdio.h>
 bool wav_data(FILE *file, uint32_t *size, unsigned *rate, unsigned *channels);
 bool track_open(const char *path);
+typedef enum {TRACK_OPEN_OK, TRACK_OPEN_MEMORY, TRACK_OPEN_FILE, TRACK_OPEN_FORMAT} TrackOpenError;
+TrackOpenError track_open_error(void);
 void track_close(void);
 bool track_loaded(void);
 // Returns output frames, zero at end, or -1 on a storage error.

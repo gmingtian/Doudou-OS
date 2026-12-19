@@ -7,13 +7,19 @@
 #include <strings.h>
 #include <limits.h>
 #include <sys/stat.h>
-#define DRMP3_DATA_CHUNK_SIZE (32 * 1024)
+#include <errno.h>
+// Keep each MP3 allocation within 16 KiB even on a fragmented heap.
+// Refill in batches after roughly half the compressed buffer is consumed.
+#define DRMP3_SPLIT_SCRATCH
+#define DRMP3_DATA_CHUNK_SIZE (16 * 1024)
+#define DRMP3_MIN_DATA_CHUNK_SIZE (8 * 1024)
 #define DR_MP3_IMPLEMENTATION
 #define DR_MP3_NO_SIMD
 // Let the player handle fallback in small, cancellable batches.
 #define DRMP3_NO_SEEK_TABLE_FALLBACK
 #include "vendor/dr_mp3.h"
 #include "mp3_seek.h"
+#include "mp3_cache.h"
 #include "resample_44100.h"
 #define DR_FLAC_IMPLEMENTATION
 #define DR_FLAC_NO_SIMD
@@ -24,6 +30,7 @@
 static FILE *wav;
 static drmp3 *mp3;
 static Mp3Index mp3_index;
+static Mp3Cache mp3_cache;
 static bool mp3_end;
 static drflac *flac;
 static bool flac_end;
@@ -37,17 +44,40 @@ static unsigned channels, rate, phase;
 static int16_t input[512*2], previous[2], next[2];
 static size_t available, offset;
 static bool primed, final_frame, failed;
+static TrackOpenError open_error;
 static unsigned left_pad, right_pad, window_head;
 static int16_t window[2*SRC_TAPS][2];
 
 bool track_loaded(void) { return wav || mp3_open || flac || other; }
+
+TrackOpenError track_open_error(void) { return open_error; }
+
+// ESP-IDF's allocator does not reliably set errno for a failed allocation.
+static void *mp3_alloc(size_t size,void *user)
+{
+    void *p=malloc(size);
+    if (!p) open_error=TRACK_OPEN_MEMORY;
+    return p;
+}
+
+static void *mp3_resize(void *ptr,size_t size,void *user)
+{
+    void *p=realloc(ptr,size);
+    if (!p) open_error=TRACK_OPEN_MEMORY;
+    return p;
+}
+
+static void mp3_free(void *ptr,void *user) { free(ptr); }
 
 void track_close(void)
 {
     if (wav) fclose(wav);
     if (flac) drflac_close(flac);
     flac=NULL;flac_end=false;flac_bitrate=0;
-    if (mp3_open) drmp3_uninit(mp3);
+    if (mp3_open) {
+        mp3_cache_close(&mp3_cache,&mp3_index,mp3,!failed);
+        drmp3_uninit(mp3);
+    }
     free(mp3); mp3=NULL;
     if (other) codec_close();
     other=false;
@@ -59,6 +89,8 @@ void track_close(void)
 bool track_open(const char *path)
 {
     track_close();
+    open_error=TRACK_OPEN_OK;
+    errno=0;
     const char *suffix=strrchr(path,'.');
     if (suffix && !strcasecmp(suffix,".flac")) {
         flac=drflac_open_file(path,NULL);
@@ -76,15 +108,27 @@ bool track_open(const char *path)
         flac=NULL;
     }
     if (suffix && !strcasecmp(suffix,".mp3")) {
-        mp3=malloc(sizeof *mp3);
-        mp3_open=mp3 && drmp3_init_file(mp3,path,NULL);
-        if (!mp3_open) {free(mp3);mp3=NULL;return false;}
+        const drmp3_allocation_callbacks alloc={NULL,mp3_alloc,mp3_resize,mp3_free};
+        mp3=mp3_alloc(sizeof *mp3,NULL);
+        if (!mp3) return false;
+        mp3_open=drmp3_init_file(mp3,path,&alloc);
+        if (!mp3_open) {
+            if (open_error!=TRACK_OPEN_MEMORY) {
+                if (errno==ENOMEM) open_error=TRACK_OPEN_MEMORY;
+                else if (!mp3->onRead || errno==EIO) open_error=TRACK_OPEN_FILE;
+                else open_error=TRACK_OPEN_FORMAT;
+            }
+            free(mp3);mp3=NULL;
+            return false;
+        }
         rate=mp3->sampleRate;
         channels=mp3->channels;
         if ((channels==1 || channels==2) && rate>=8000 && rate<=48000) {
             mp3_index_init(&mp3_index,mp3);
+            mp3_cache_open(&mp3_cache,&mp3_index,mp3,path);
             return true;
         }
+        open_error=TRACK_OPEN_FORMAT;
         drmp3_uninit(mp3);
         mp3_open=false;free(mp3);mp3=NULL;
         return false;
@@ -100,6 +144,11 @@ bool track_open(const char *path)
         wav=NULL;
     }
     other=codec_open(path,&rate,&channels);
+    if (!other) {
+        if (errno==ENOMEM) open_error=TRACK_OPEN_MEMORY;
+        else if (errno==ENOENT || errno==EIO || errno==EMFILE || errno==ENFILE) open_error=TRACK_OPEN_FILE;
+        else open_error=TRACK_OPEN_FORMAT;
+    }
     return other;
 }
 
@@ -330,14 +379,22 @@ LiveAudio *live_audio_create(bool aac)
     if(aac){
         esp_aac_dec_cfg_t cfg=ESP_AAC_DEC_CONFIG_DEFAULT();
         if(esp_aac_dec_open(&cfg,sizeof cfg,&d->aac)==ESP_AUDIO_ERR_OK)return d;
-    }else if((d->codec=calloc(1,sizeof *d->codec)))return d;
+    }else if((d->codec=calloc(1,sizeof *d->codec))){
+        d->codec->scratch=malloc(sizeof *d->codec->scratch);
+        if(d->codec->scratch)return d;
+        free(d->codec);
+    }
     free(d);return NULL;
 }
 void live_audio_reset(LiveAudio *d)
 {
     drmp3dec *codec=d->codec;
     void *aac=d->aac;
-    if(codec)memset(codec,0,sizeof *codec);
+    if(codec){
+        drmp3dec_scratch *scratch=codec->scratch;
+        memset(codec,0,sizeof *codec);
+        codec->scratch=scratch;
+    }
     if(aac)esp_aac_dec_reset(aac);
     memset(d,0,sizeof *d);
     d->codec=codec;d->aac=aac;
@@ -345,7 +402,7 @@ void live_audio_reset(LiveAudio *d)
 void live_audio_free(LiveAudio *d)
 {
     if(d && d->aac)esp_aac_dec_close(d->aac);
-    if(d)free(d->codec);
+    if(d && d->codec){free(d->codec->scratch);free(d->codec);}
     free(d);
 }
 int live_audio_kbps(const LiveAudio *d){return d?d->kbps:0;}
