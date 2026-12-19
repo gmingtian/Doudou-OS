@@ -4651,11 +4651,15 @@ static drmp3_bool32 drmp3_seek_to_pcm_frame__seek_table(drmp3* pMP3, drmp3_uint6
 
     /* The two frames before the target need to have decoded, otherwise fall back to decoding from the start. */
     if (iMP3Frame != seekPoint.mp3FramesToDiscard || (mp3FramesDecoded < 2 && seekPoint.seekPosInBytes != pMP3->streamStartOffset)) {
+#ifdef DRMP3_NO_SEEK_TABLE_FALLBACK
+        return DRMP3_FALSE;
+#else
         if (!drmp3_seek_to_start_of_stream(pMP3)) {
             return DRMP3_FALSE;
         }
 
         return drmp3_seek_forward_by_pcm_frames__brute_force(pMP3, frameIndex);
+#endif
     }
 
     /* We seeked to an MP3 frame in the raw stream so we need to make sure the current PCM frame is set correctly. */

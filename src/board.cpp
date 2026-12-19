@@ -110,7 +110,12 @@ static void apply_speaker_volume(unsigned volume)
     // this control, so convert the desired amplitude into mixer units.
     float level=volume*0.01f;
     float amplitude=level*(0.12f+0.88f*level);
-    M5.Speaker.setChannelVolume(0,std::lround(255.0f*std::sqrt(amplitude)));
+    float mixer=255.0f*std::sqrt(amplitude);
+    // The ADV's mono mixer gain is 2*16*master^2*channel^2 / 2^36,
+    // before the DAC trim. At master=200 keep channel <=231 to avoid
+    // clipping full-scale music, preserving the curve through volume 80.
+    if (mixer>207.0f) mixer=207.0f+(mixer-207.0f)*0.5f;
+    M5.Speaker.setChannelVolume(0,std::lround(mixer));
     last_volume=volume;
 }
 
@@ -186,8 +191,9 @@ static void destroy_feeder()
 {
     if (feeder_handle) {
         feeder_exit.store(true,std::memory_order_release);
-        if (feeder_wake) xSemaphoreGive(feeder_wake);
-        if (feeder_exited) xSemaphoreTake(feeder_exited,pdMS_TO_TICKS(500));
+        xSemaphoreGive(feeder_wake);
+        // The ring and semaphores belong to the feeder until it acknowledges exit.
+        xSemaphoreTake(feeder_exited,portMAX_DELAY);
         feeder_handle=nullptr;
     }
     if (speaker_ring) {vStreamBufferDelete(speaker_ring);speaker_ring=nullptr;}

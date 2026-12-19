@@ -15,7 +15,7 @@
 #include <cstring>
 
 static QueueHandle_t views, duration_requests, duration_results;
-struct Timing {size_t id;unsigned generation; char name[504]; unsigned ms; void (*run)(void*); void *arg;};
+struct Timing {size_t id;unsigned generation; char path[520]; unsigned ms; void (*run)(void*); void *arg;};
 static unsigned metadata_ms;
 static bool media_worker_ready;
 bool media_worker_submit(void (*run)(void *),void *arg)
@@ -29,9 +29,7 @@ static void duration_task(void *)
         Timing timing;
         xQueueReceive(duration_requests,&timing,portMAX_DELAY);
         if(timing.run){timing.run(timing.arg);continue;}
-        char path[520];
-        snprintf(path,sizeof path,"/sd/Music/%s",timing.name);
-        timing.ms=media_duration_ms(path);
+        timing.ms=media_duration_ms(timing.path);
         xQueueOverwrite(duration_results,&timing);
     }
 }
@@ -602,7 +600,7 @@ static void display_view(const PlayerView &v,int batt,unsigned tick)
             snprintf(s,sizeof s,ui_tr("最低可用 %u KiB"),v.heap_low);label(8,48,s,muted);
             snprintf(s,sizeof s,ui_tr("TF %u KiB   缓存 %u KiB"),v.swap_kib,v.swap_resident_kib);label(8,69,s,teal);
             snprintf(s,sizeof s,ui_tr("读入 %u   换出 %u 页"),v.swap_in,v.swap_out);label(8,90,s,white);
-            label(8,115,ui_tr("Tab 设备信息   Esc 返回"),muted);
+            label(8,115,v.location[0]?v.location:ui_tr("Tab 设备信息   Esc 返回"),muted,224);
         } else {
             snprintf(s,sizeof s,"Doudou OS   v%.32s",v.os_version?v.os_version:"--");
             label(8,24,s,teal,224);
@@ -726,11 +724,12 @@ static void ui_task(void *)
         if (generation!=view.catalog_generation) {generation=view.catalog_generation;previous=SIZE_MAX;metadata_ms=0;}
         if (view.page==LAN_TRANSFER || view.radio_source) {
             if (previous!=SIZE_MAX) {lyrics.load(nullptr);previous=SIZE_MAX;}
-        } else if (view.page<=LYRICS && view.count && view.current!=previous) {
+        } else if ((view.page==NOW_PLAYING || view.page==LYRICS) && view.count && view.current!=previous) {
             metadata_ms=0;
             bool queued=true;
             if (!view.total_ms && media_worker_ready) {
-                Timing t{};t.id=view.current;t.generation=generation;snprintf(t.name,sizeof t.name,"%s",view.song);
+                Timing t{};t.id=view.current;t.generation=generation;
+                snprintf(t.path,sizeof t.path,"/sd/Music/%s",view.song);
                 queued=xQueueSend(duration_requests,&t,0)==pdTRUE;
             }
             if(queued){change_track(view.song);previous=view.current;}

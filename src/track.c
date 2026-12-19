@@ -10,7 +10,11 @@
 #define DRMP3_DATA_CHUNK_SIZE (32 * 1024)
 #define DR_MP3_IMPLEMENTATION
 #define DR_MP3_NO_SIMD
+// Let the player handle fallback in small, cancellable batches.
+#define DRMP3_NO_SEEK_TABLE_FALLBACK
 #include "vendor/dr_mp3.h"
+#include "mp3_seek.h"
+#include "resample_44100.h"
 #define DR_FLAC_IMPLEMENTATION
 #define DR_FLAC_NO_SIMD
 #define DR_FLAC_NO_OGG
@@ -19,6 +23,8 @@
 
 static FILE *wav;
 static drmp3 *mp3;
+static Mp3Index mp3_index;
+static bool mp3_end;
 static drflac *flac;
 static bool flac_end;
 static int flac_bitrate;
@@ -31,6 +37,8 @@ static unsigned channels, rate, phase;
 static int16_t input[512*2], previous[2], next[2];
 static size_t available, offset;
 static bool primed, final_frame, failed;
+static unsigned left_pad, right_pad, window_head;
+static int16_t window[2*SRC_TAPS][2];
 
 bool track_loaded(void) { return wav || mp3_open || flac || other; }
 
@@ -44,7 +52,8 @@ void track_close(void)
     if (other) codec_close();
     other=false;
     wav=NULL;
-    mp3_open=primed=final_frame=failed=false;
+    mp3_open=mp3_end=primed=final_frame=failed=false;
+    left_pad=SRC_LEFT;
     offset=available=phase=0;
 }
 bool track_open(const char *path)
@@ -72,7 +81,10 @@ bool track_open(const char *path)
         if (!mp3_open) {free(mp3);mp3=NULL;return false;}
         rate=mp3->sampleRate;
         channels=mp3->channels;
-        if ((channels==1 || channels==2) && rate>=8000 && rate<=48000) return true;
+        if ((channels==1 || channels==2) && rate>=8000 && rate<=48000) {
+            mp3_index_init(&mp3_index,mp3);
+            return true;
+        }
         drmp3_uninit(mp3);
         mp3_open=false;free(mp3);mp3=NULL;
         return false;
@@ -103,7 +115,8 @@ static bool next_frame(int16_t frame[2])
             available=flac_end?0:drflac_read_pcm_frames_s16(flac,512,input);
             if (!available && !flac_end && flac->currentPCMFrame<flac->totalPCMFrameCount) failed=true;
         } else if (mp3_open) {
-            available=drmp3_read_pcm_frames_s16(mp3,512,input);
+            available=mp3_end?0:drmp3_read_pcm_frames_s16(mp3,512,input);
+            if (available) mp3_note_playback(&mp3_index,mp3);
         } else {
             size_t bytes=512*channels*sizeof(int16_t);
             if (remaining<bytes) bytes=remaining;
@@ -129,9 +142,51 @@ static void mix_stereo(int16_t *out,const int16_t a[2],const int16_t b[2],int32_
     for(int ch=0;ch<2;ch++)out[ch]=(int16_t)((inv*(int32_t)a[ch]+frac*(int32_t)b[ch])>>16);
 }
 
+// Duplicate the window in memory so each FIR pass reads contiguous samples,
+// including at wraparound. Extend the edge samples only at the file ends.
+static void append_sample(void)
+{
+    int16_t *sample=window[window_head];
+    if (right_pad || !next_frame(sample)) {
+        memcpy(sample,window[window_head+SRC_TAPS-1],sizeof window[0]);
+        right_pad++;
+    }
+    memcpy(window[window_head+SRC_TAPS],sample,sizeof window[0]);
+    window_head=(window_head+1)%SRC_TAPS;
+}
+
+static int read_44100(int16_t *out,size_t frames)
+{
+    if (!primed) {
+        if (!next_frame(window[0])) return failed?-1:0;
+        for (unsigned i=1;i<=left_pad;i++) memcpy(window[i],window[0],sizeof window[0]);
+        memcpy(window+SRC_TAPS,window,(left_pad+1)*sizeof window[0]);
+        right_pad=0;
+        window_head=left_pad+1;
+        while (window_head) append_sample();
+        primed=true;
+    }
+    size_t n=0;
+    while (n<frames && right_pad<SRC_TAPS-SRC_LEFT) {
+        if (out) resample_44100(out+2*n,window+window_head,phase);
+        n++;
+        phase+=44100;
+        if (phase>=48000) {
+            phase-=48000;
+            append_sample();
+        }
+    }
+    return (int)n;
+}
+
 int track_read(int16_t *out, size_t frames)
 {
     if (!track_loaded() || failed) return -1;
+    if (mp3_open && mp3_index.scanning && !mp3_cancel_scan(&mp3_index,mp3)) {
+        failed=true;
+        return -1;
+    }
+    if (rate==44100) return read_44100(out,frames);
     if (!primed) {
         if (!next_frame(previous)) return failed ? -1 : 0;
         if (!next_frame(next)) { memcpy(next,previous,sizeof next); final_frame=true; }
@@ -162,16 +217,55 @@ int track_read(int16_t *out, size_t frames)
     return (int)n;
 }
 
+// Include the filter's real input history so a seek matches continuous play.
+static uint64_t seek_input(uint64_t target)
+{
+    uint64_t native=target*rate/48000;
+    if (rate!=44100) return native;
+    return native>SRC_LEFT?native-SRC_LEFT:0;
+}
+
+bool track_prepare_seek(uint64_t target)
+{
+    return !mp3_open || mp3_scan_step(&mp3_index,mp3,seek_input(target));
+}
+
 bool track_seek(uint64_t target,uint64_t *position)
 {
-    if ((!wav || wav_start<0) && !flac) return false;
+    if ((!wav || wav_start<0) && !flac && !mp3_open) return false;
     unsigned stride=channels*sizeof(int16_t);
     uint64_t length=flac?flac->totalPCMFrameCount:wav_bytes/stride;
+    if (mp3_open) {
+        // The player prepares incrementally. Also allow synchronous callers.
+        while (!track_prepare_seek(target)) {}
+        uint64_t trim=mp3->delayInPCMFrames+mp3->paddingInPCMFrames;
+        length=mp3->totalPCMFrameCount!=UINT64_MAX && mp3->totalPCMFrameCount>trim?
+               mp3->totalPCMFrameCount-trim:0;
+    }
     uint64_t duration=(length*48000+rate-1)/rate;
     if (duration && target>duration) target=duration;
-    uint64_t native=target*rate/48000;
-    if (flac) {
-        bool end=duration && target==duration;
+    bool end=duration && target==duration;
+    uint64_t native=end?length:seek_input(target);
+    if (mp3_open) {
+        if (!end && native && mp3_index.disabled) {
+            if (!mp3_cancel_scan(&mp3_index,mp3)) failed=true;
+            return false;
+        }
+        if (!end && !mp3_position(&mp3_index,mp3,native)) {
+            // A failed decoder seek may already have invalidated its PCM and
+            // compressed buffers. Restart the sequential fallback from zero.
+            mp3_index.disabled=true;
+            mp3_index.scanning=mp3_index.borrowed=false;
+            failed=!drmp3_seek_to_pcm_frame(mp3,0);
+            mp3_end=primed=final_frame=false;
+            offset=available=phase=0;
+            left_pad=SRC_LEFT;
+            *position=0;
+            return false;
+        }
+        mp3_end=end;
+        if (!end) mp3_note_playback(&mp3_index,mp3);
+    } else if (flac) {
         if (!end && !drflac_seek_to_pcm_frame(flac,native)) return false;
         flac_end=end;
     } else {
@@ -181,6 +275,7 @@ bool track_seek(uint64_t target,uint64_t *position)
         remaining=wav_bytes-(uint32_t)bytes;
     }
     offset=available=0;phase=target*rate%48000;
+    if (rate==44100) left_pad=SRC_LEFT-(target*rate/48000-native);
     primed=final_frame=failed=false;
     *position=target;
     return true;

@@ -158,7 +158,7 @@ static size_t selected;
 static uint64_t submitted;
 static bool seeking;
 static uint64_t seek_target;
-static bool seek_pending;
+static bool seek_pending,seek_save_pending;
 static int seek_direction;
 static TickType_t seek_changed;
 static size_t saved_index=SIZE_MAX;
@@ -177,7 +177,24 @@ typedef struct {
 } PlaybackReset;
 static RTC_NOINIT_ATTR volatile PlaybackReset checkpoint;
 static PlaybackReset last_fault;
-static const uint32_t playback_tag=0x5a504c31;
+// Keep the existing playback record layout. An entry can fail before a decoder
+// is loaded, so distinguish the directory operations from displaying the list.
+enum { playback_tag=0x5a504c31, now_tag, library_tag, list_check_tag, list_read_tag,
+       lists_tag, list_tracks_tag, sync_stop_tag };
+
+static const char *music_stage(uint32_t tag)
+{
+    switch(tag) {
+    case now_tag: return "正在播放";
+    case library_tag: return "本地音乐";
+    case list_check_tag: return "检查歌单";
+    case list_read_tag: return "正在读取歌单";
+    case lists_tag: return "我的歌单";
+    case list_tracks_tag: return "歌单曲目";
+    case sync_stop_tag: return "结束校时";
+    default: return NULL;
+    }
+}
 
 static const char *reset_label(unsigned reason)
 {
@@ -193,7 +210,7 @@ static const char *reset_label(unsigned reason)
 static void read_playback_reset(void)
 {
     unsigned reason=esp_reset_reason();
-    if (checkpoint.tag==playback_tag && reset_label(reason)) {
+    if ((checkpoint.tag==playback_tag || music_stage(checkpoint.tag)) && reset_label(reason)) {
         last_fault=checkpoint;
         last_fault.reason=reason;
         if (settings && nvs_set_blob(settings,"play_fault",&last_fault,sizeof last_fault)==ESP_OK)
@@ -209,16 +226,25 @@ static void read_playback_reset(void)
              (unsigned)last_fault.heap,(unsigned)last_fault.largest);
 }
 
-static void sample_playback(void)
+static void mark_music(uint32_t tag)
 {
-    if (paused || !track_loaded()) {checkpoint.tag=0;return;}
     uint32_t seconds=(uint32_t)(submitted/48000);
-    if (checkpoint.tag==playback_tag && checkpoint.seconds==seconds) return;
+    if (checkpoint.tag==tag && checkpoint.seconds==seconds) return;
     checkpoint.tag=0;
     checkpoint.seconds=seconds;
     checkpoint.heap=esp_get_free_heap_size();
     checkpoint.largest=heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
-    checkpoint.tag=playback_tag;
+    checkpoint.tag=tag;
+}
+
+static void sample_playback(void)
+{
+    if (page==PLAYLISTS) mark_music(lists_tag);
+    else if (page==PLAYLIST_TRACKS) mark_music(list_tracks_tag);
+    else if (page==LIBRARY) mark_music(library_tag);
+    else if (!paused && track_loaded()) mark_music(playback_tag);
+    else if (page==NOW_PLAYING) mark_music(now_tag);
+    else checkpoint.tag=0;
 }
 
 static bool match_at(size_t i,size_t *song)
@@ -291,6 +317,13 @@ static void save_resume(bool force)
     if (preview_playing || !settings || !track_loaded() || !current_name[0] || (seeking && !force)) return;
     TickType_t now=xTaskGetTickCount();
     if (retry && now-failed_at<pdMS_TO_TICKS(5000)) return;
+    // Refill the audio buffers before writing flash. Repeated seeks only
+    // need one resume record once the user settles on a position.
+    if (seek_save_pending) {
+        if (!force && now-seek_changed<pdMS_TO_TICKS(1000)) return;
+        force=true;
+        seek_save_pending=false;
+    }
     uint32_t seconds=playback_position()/48000;
     if (index_now==saved_index && (seconds==saved_seconds ||
         (!force && seconds>saved_seconds && seconds-saved_seconds<120))) return;
@@ -323,7 +356,7 @@ static void open_song(void)
 {
     char path[520];
     queue_ended=music_eof=false;
-    seeking=false;seek_pending=false;seek_direction=0;
+    seeking=false;seek_pending=seek_save_pending=false;seek_direction=0;
     if (!catalog_name(index_now,current_name,sizeof current_name)) {
         track_close();current_name[0]=0;paused=true;notice="曲库缓存读取失败";return;
     }
@@ -543,15 +576,25 @@ static void seek_relative(bool forward)
     publish();
 }
 
-// Container decoders need their headers and frame history. Advance them
-// without output, yielding between batches so the keys and UI keep working.
+static void finish_seek(void)
+{
+    seeking=false;
+    notice=NULL;
+    seek_changed=xTaskGetTickCount();
+    seek_save_pending=true;
+    publish();
+}
+
+// Extend the MP3 index or advance a sequential decoder in batches so the
+// player can handle more key presses and cancellations between reads.
 static void seek_step(void)
 {
     if (seek_pending) {
-        if (xTaskGetTickCount()-seek_changed<pdMS_TO_TICKS(130)) {vTaskDelay(1);return;}
+        if ((seek_direction && xTaskGetTickCount()-seek_changed<pdMS_TO_TICKS(60)) ||
+            !track_prepare_seek(seek_target)) {vTaskDelay(1);return;}
         seek_pending=false;
         if (track_seek(seek_target,&submitted)) {
-            seeking=false;notice=NULL;seek_changed=xTaskGetTickCount();save_resume(true);publish();return;
+            finish_seek();return;
         }
         if (seek_target<submitted) {
             int direction=seek_direction;
@@ -569,7 +612,7 @@ static void seek_step(void)
         else notice=paused?"已到曲末":NULL;
     } else {
         submitted+=count;
-        if (submitted==seek_target) {seeking=false;notice=NULL;save_resume(true);}
+        if (submitted==seek_target) finish_seek();
     }
     vTaskDelay(1);
 }
@@ -1063,7 +1106,10 @@ static void extra_view(PlayerView *v)
         SwapStats stats;swap_stats(&stats);v->memory_info=memory_info;
         v->swap_in=stats.reads;v->swap_out=stats.writes;v->swap_kib=stats.disk_kib;
         v->swap_resident_kib=stats.resident_kib;
-        if (last_fault.tag==playback_tag && reset_label(last_fault.reason))
+        const char *stage=music_stage(last_fault.tag);
+        if (stage && reset_label(last_fault.reason))
+            snprintf(v->location,sizeof v->location,ui_tr("上次%s  %s"),ui_tr(reset_label(last_fault.reason)),ui_tr(stage));
+        else if (last_fault.tag==playback_tag && reset_label(last_fault.reason))
             snprintf(v->location,sizeof v->location,ui_tr("上次%s  %u:%02u"),ui_tr(reset_label(last_fault.reason)),
                      (unsigned)last_fault.seconds/60,(unsigned)last_fault.seconds%60);
     }
@@ -1287,10 +1333,12 @@ static void open_library(unsigned parent,bool clear_search)
 
 static void open_lists(bool add,size_t song)
 {
+    mark_music(list_check_tag);
     if(!sd_ok || (mkdir(PLAYLIST_ROOT,0775) && errno!=EEXIST) || !list_recover()){
         page_hint=notice="存储卡读取失败";return;
     }
     list_parent=page;adding_song=add;add_song=song;page=PLAYLISTS;page_hint=NULL;
+    mark_music(list_read_tag);
     files_open_root(FILES_PLAYLISTS);
     if(active_list.path[0] && !queue_detached)files_focus(strrchr(active_list.path,'/')+1);
     shelf_create=!files_view()->total;
@@ -1550,6 +1598,12 @@ static void music_menu_keys(char k)
     else if(k=='5' || k=='r' || k=='R')music_choice=4;
     else if(k!='\n')return;
     page_hint=NULL;
+    // Give local browsing the same headroom as opening a file directly.
+    // Only relinquish temporary boot sync. Background radio owns its Wi-Fi.
+    if(music_choice<=2 && boot_sync && !radio_chosen){
+        mark_music(sync_stop_tag);
+        cancel_boot_sync();
+    }
     switch(music_choice){
     case 0:page=radio_chosen?RADIO_PLAYER:NOW_PLAYING;break;
     case 1:open_library(MUSIC_MENU,k=='f' || k=='F');break;
@@ -2181,7 +2235,6 @@ void app_main(void)
                 timer_alert=alert;alert_until=now_ms+6000;last_input=now;
                 if (dark) {set_dark(false);}
             }
-            sample_playback();
             serial_audio_poll();
             poll_audio_output();radio_tick();poll_list_edit();
             search_step();
@@ -2211,6 +2264,7 @@ void app_main(void)
             if (!dark && !keep_lit && timeout_index && now-last_input>=pdMS_TO_TICKS(1000*timeouts[timeout_index])) {
                 set_dark(true);
             }
+            sample_playback();
             save_resume(paused && !seeking);
             if (page==BOOK_READER && now-last_input>=pdMS_TO_TICKS(1200) && now-draw>=pdMS_TO_TICKS(180)) book_save();
             if (prefs_dirty && now-last_input>=pdMS_TO_TICKS(750)) preferences(true);

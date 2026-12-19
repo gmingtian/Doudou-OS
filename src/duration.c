@@ -1,5 +1,6 @@
 #include "duration.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <limits.h>
@@ -102,7 +103,7 @@ static bool mp3_hdr_parse(const uint8_t h[4],unsigned *ver_out,unsigned *hz_out,
     return true;
 }
 
-static unsigned mp3_duration_ms(FILE *f,long bytes)
+static unsigned mp3_duration_ms(FILE *f,long bytes,uint8_t *buf,size_t capacity)
 {
     uint8_t h[10];
     if (fread(h,1,10,f)!=10) return 0;
@@ -114,8 +115,7 @@ static unsigned mp3_duration_ms(FILE *f,long bytes)
     }
     if (fseek(f,start,SEEK_SET)) return 0;
     // Read one sequential 4 KiB window instead of thousands of fseek()+fread(7) calls.
-    uint8_t buf[4096];
-    size_t got=fread(buf,1,sizeof buf,f);
+    size_t got=fread(buf,1,capacity,f);
     if (got<48) return 0;
     for (size_t off=0;off+4<=got;off++) {
         unsigned ver,hz,kbps,spf,len;
@@ -162,7 +162,16 @@ unsigned media_duration_ms(const char *path)
     unsigned ms=0;uint8_t h[42];
     if (!strcasecmp(ext,".m4a")) ms=mp4(f,bytes,false);
     else if (!strcasecmp(ext,".ogg") || !strcasecmp(ext,".opus")) ms=ogg(f,bytes);
-    else if (!strcasecmp(ext,".mp3")) ms=mp3_duration_ms(f,bytes);
+    else if (!strcasecmp(ext,".mp3")) {
+        // The media worker has a 4 KiB stack including filesystem calls.
+        // Duration is optional when Wi-Fi or the decoder needs the heap.
+        enum { MP3_WINDOW=4096 };
+        uint8_t *buf=malloc(MP3_WINDOW);
+        if (buf) {
+            ms=mp3_duration_ms(f,bytes,buf,MP3_WINDOW);
+            free(buf);
+        }
+    }
     else if (!strcasecmp(ext,".aac")) ms=frame_stream(f,bytes,true);
     else if (!strcasecmp(ext,".flac") && fread(h,1,42,f)==42 && !memcmp(h,"fLaC",4) && !(h[4]&127)) {
         unsigned rate=h[18]<<12|h[19]<<4|h[20]>>4;
