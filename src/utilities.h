@@ -5,6 +5,8 @@ extern "C" {
 #endif
 void speaker_release(void);
 bool speaker_idle(void);
+void speaker_pause(bool paused);
+size_t speaker_buffered_frames(void);
 bool recorder_old_name(const char *s);
 void recorder_migrate(void);
 const char *recorder_start(void);

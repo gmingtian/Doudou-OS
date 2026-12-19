@@ -275,7 +275,7 @@ static void scan(const char *folder, unsigned depth)
 static uint64_t playback_position(void)
 {
     if (seeking) return seek_target;
-    size_t queued=use_usb?xStreamBufferBytesAvailable(pcm)/4:0;
+    size_t queued=use_usb?xStreamBufferBytesAvailable(pcm)/4:speaker_buffered_frames();
     return submitted>queued?submitted-queued:0;
 }
 
@@ -293,7 +293,7 @@ static void save_resume(bool force)
     if (retry && now-failed_at<pdMS_TO_TICKS(5000)) return;
     uint32_t seconds=playback_position()/48000;
     if (index_now==saved_index && (seconds==saved_seconds ||
-        (!force && seconds>saved_seconds && seconds-saved_seconds<30))) return;
+        (!force && seconds>saved_seconds && seconds-saved_seconds<120))) return;
     ResumeRecord record={.seconds=seconds};
     size_t bytes=strlen(current_name)+1;
     memcpy(record.name,current_name,bytes);
@@ -506,7 +506,7 @@ static void toggle_music(void)
         reset_order(start);paused=false;select_song(song);return;
     }
     ensure_track();
-    if(track_loaded()){paused=!paused;notice=NULL;}
+    if(track_loaded()){paused=!paused;if(!use_usb)speaker_pause(paused);notice=NULL;}
 }
 static void restore_list(void)
 {
@@ -648,6 +648,7 @@ static bool prepare_network(void)
 {
     boot_sync=false;
     suspend_track();
+    speaker_release();
     bool ok=network_enable(true);
     network_read(&net);
     return ok;
@@ -764,6 +765,7 @@ static void connect_station(unsigned destination)
         return;
     }
     suspend_track();
+    speaker_release();
     (void)swap_compact();
     if(use_usb)size_usb_buffer(true);
     if(!radio_http_prepare(stations->tuned.url)){
@@ -2227,6 +2229,7 @@ void app_main(void)
         if (seeking) {seek_step();continue;}
         bool live=radio_state==RADIO_ON;
         dac_gate(use_usb && (!paused || preview_playing || live));
+        speaker_pause(!use_usb && paused && !preview_playing && !live);
         if (preview_playing && preview_eof) {
             if (use_usb?(!dac_ready() || !xStreamBufferBytesAvailable(pcm)):speaker_idle())
                 stop_preview("试听结束");

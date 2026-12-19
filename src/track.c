@@ -7,7 +7,7 @@
 #include <strings.h>
 #include <limits.h>
 #include <sys/stat.h>
-#define DRMP3_DATA_CHUNK_SIZE (24 * 1024)
+#define DRMP3_DATA_CHUNK_SIZE (32 * 1024)
 #define DR_MP3_IMPLEMENTATION
 #define DR_MP3_NO_SIMD
 #include "vendor/dr_mp3.h"
@@ -122,7 +122,11 @@ static bool next_frame(int16_t frame[2])
 
 static void mix_stereo(int16_t *out,const int16_t a[2],const int16_t b[2],int32_t weight)
 {
-    for(int ch=0;ch<2;ch++)out[ch]=((48000-weight)*a[ch]+weight*b[ch])/48000;
+    if (!weight) {out[0]=a[0];out[1]=a[1];return;}
+    // Fixed-point 1/48000 approximation: weight in [1, 47999] -> frac in [1, 65534].
+    int32_t frac=(int32_t)(((uint32_t)weight*89479u)>>16);
+    int32_t inv=65536-frac;
+    for(int ch=0;ch<2;ch++)out[ch]=(int16_t)((inv*(int32_t)a[ch]+frac*(int32_t)b[ch])>>16);
 }
 
 int track_read(int16_t *out, size_t frames)
@@ -134,6 +138,16 @@ int track_read(int16_t *out, size_t frames)
         primed=true;
     }
     size_t n=0;
+    if (rate==48000 && phase==0) {
+        while (n<frames) {
+            if (out) {out[2*n]=previous[0];out[2*n+1]=previous[1];}
+            n++;
+            if (final_frame) { primed=false; return (int)n; }
+            memcpy(previous,next,sizeof next);
+            if (!next_frame(next)) { memcpy(next,previous,sizeof next); final_frame=true; }
+        }
+        return (int)n;
+    }
     while (n<frames) {
         if(out)mix_stereo(out+2*n,previous,next,phase);
         n++;

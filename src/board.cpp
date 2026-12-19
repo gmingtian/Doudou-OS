@@ -1,9 +1,15 @@
 #include <M5Unified.h>
 #include "volume_hold.h"
 #include "utilities.h"
+#include <atomic>
 #include <cstring>
 #include <cmath>
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/stream_buffer.h"
+#include "freertos/task.h"
 
 void board_init()
 {
@@ -82,11 +88,145 @@ char read_key(bool volume_gestures,bool home_navigation)
 }
 
 static int16_t speaker_blocks[3][SPEAKER_BLOCK_FRAMES];
+static int16_t speaker_mono_scratch[SPEAKER_BLOCK_FRAMES];
 static int slot;
 static bool configured=false;
 static unsigned last_volume=101;
+static std::atomic<unsigned> target_volume{0};
+static std::atomic<bool> spk_paused{false};
+static std::atomic<bool> feeder_exit{false};
+static std::atomic<bool> feeder_busy{false};
+static std::atomic<uint32_t> stop_gen{0};
+static StreamBufferHandle_t speaker_ring=nullptr;
+static SemaphoreHandle_t feeder_wake=nullptr;
+static SemaphoreHandle_t feeder_mutex=nullptr;
+static SemaphoreHandle_t feeder_exited=nullptr;
+static TaskHandle_t feeder_handle=nullptr;
+
+static void apply_speaker_volume(unsigned volume)
+{
+    if (last_volume==volume) return;
+    // Give sensitive earphones a wider quiet range. The M5 mixer squares
+    // this control, so convert the desired amplitude into mixer units.
+    float level=volume*0.01f;
+    float amplitude=level*(0.12f+0.88f*level);
+    M5.Speaker.setChannelVolume(0,std::lround(255.0f*std::sqrt(amplitude)));
+    last_volume=volume;
+}
+
+static size_t choose_ring_bytes()
+{
+    size_t largest=heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+    if (largest>=96*1024) return 32768; // ~341 ms mono @ 48 kHz
+    if (largest>=64*1024) return 16384; // ~170 ms mono @ 48 kHz
+    if (largest>=40*1024) return 8192;  // ~85 ms mono @ 48 kHz
+    return 0;
+}
+
+static void speaker_feeder(void *)
+{
+    const size_t block_bytes=SPEAKER_BLOCK_FRAMES*sizeof(int16_t);
+    const size_t prebuf_bytes=block_bytes*2;
+    TickType_t prime_start=0;
+    bool priming=false;
+    for (;;) {
+        if (feeder_exit.load(std::memory_order_acquire)) break;
+        StreamBufferHandle_t ring=speaker_ring;
+        if (!ring || spk_paused.load(std::memory_order_acquire)) {
+            priming=false;
+            xSemaphoreTake(feeder_wake,pdMS_TO_TICKS(20));
+            continue;
+        }
+        size_t avail=xStreamBufferBytesAvailable(ring);
+        if (avail<sizeof(int16_t)) {
+            priming=false;
+            xSemaphoreTake(feeder_wake,pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (M5.Speaker.isPlaying(0)>=2) {
+            priming=false;
+            vTaskDelay(pdMS_TO_TICKS(3));
+            continue;
+        }
+        // Brief pre-buffer when starting from idle so track start/resume
+        // never underruns immediately while the decoder runs ahead.
+        if (!M5.Speaker.isPlaying(0) && avail<prebuf_bytes) {
+            TickType_t now=xTaskGetTickCount();
+            if (!priming) {priming=true;prime_start=now;}
+            if (now-prime_start<pdMS_TO_TICKS(24)) {
+                vTaskDelay(pdMS_TO_TICKS(2));
+                continue;
+            }
+        }
+        priming=false;
+        uint32_t gen=stop_gen.load(std::memory_order_acquire);
+        feeder_busy.store(true,std::memory_order_release);
+        xSemaphoreTake(feeder_mutex,portMAX_DELAY);
+        if (!feeder_exit.load(std::memory_order_acquire) &&
+            !spk_paused.load(std::memory_order_acquire) &&
+            stop_gen.load(std::memory_order_acquire)==gen &&
+            speaker_ring==ring &&
+            M5.Speaker.isPlaying(0)<2) {
+            size_t got=xStreamBufferReceive(ring,speaker_blocks[slot],block_bytes,0);
+            if (got>=sizeof(int16_t)) {
+                apply_speaker_volume(target_volume.load(std::memory_order_relaxed));
+                size_t frames=got/sizeof(int16_t);
+                if (M5.Speaker.playRaw(speaker_blocks[slot],frames,48000,false,1,0))
+                    slot=(slot+1)%3;
+            }
+        }
+        xSemaphoreGive(feeder_mutex);
+        feeder_busy.store(false,std::memory_order_release);
+    }
+    xSemaphoreGive(feeder_exited);
+    vTaskDelete(NULL);
+}
+
+static void destroy_feeder()
+{
+    if (feeder_handle) {
+        feeder_exit.store(true,std::memory_order_release);
+        if (feeder_wake) xSemaphoreGive(feeder_wake);
+        if (feeder_exited) xSemaphoreTake(feeder_exited,pdMS_TO_TICKS(500));
+        feeder_handle=nullptr;
+    }
+    if (speaker_ring) {vStreamBufferDelete(speaker_ring);speaker_ring=nullptr;}
+    if (feeder_wake) {vSemaphoreDelete(feeder_wake);feeder_wake=nullptr;}
+    if (feeder_mutex) {vSemaphoreDelete(feeder_mutex);feeder_mutex=nullptr;}
+    if (feeder_exited) {vSemaphoreDelete(feeder_exited);feeder_exited=nullptr;}
+    feeder_exit.store(false,std::memory_order_release);
+    feeder_busy.store(false,std::memory_order_release);
+}
+
+static void start_feeder()
+{
+    if (speaker_ring || feeder_handle) return;
+    size_t bytes=choose_ring_bytes();
+    if (!bytes) {
+        ESP_LOGW("board_audio","low heap, using direct speaker mode");
+        return;
+    }
+    speaker_ring=xStreamBufferCreate(bytes,sizeof(int16_t));
+    feeder_wake=xSemaphoreCreateBinary();
+    feeder_mutex=xSemaphoreCreateMutex();
+    feeder_exited=xSemaphoreCreateBinary();
+    if (!speaker_ring || !feeder_wake || !feeder_mutex || !feeder_exited) {
+        destroy_feeder();
+        return;
+    }
+    feeder_exit.store(false,std::memory_order_release);
+    if (xTaskCreatePinnedToCore(speaker_feeder,"spk_feed",3072,nullptr,3,&feeder_handle,0)!=pdPASS) {
+        feeder_handle=nullptr;
+        destroy_feeder();
+        return;
+    }
+    ESP_LOGI("board_audio","speaker ring=%u bytes (~%u ms)",
+             (unsigned)bytes,(unsigned)(bytes/96));
+}
+
 void speaker_release()
 {
+    destroy_feeder();
     M5.Speaker.end();
     configured=false;
     last_volume=101;
@@ -94,6 +234,12 @@ void speaker_release()
 static bool configure_speaker()
 {
     if (configured) return true;
+    auto cfg=M5.Speaker.config();
+    cfg.dma_buf_len=512;
+    cfg.dma_buf_count=6;   // 64 ms I2S DMA buffer @ 48 kHz
+    cfg.task_priority=4;
+    cfg.task_pinned_core=0;
+    M5.Speaker.config(cfg);
     if (!M5.Speaker.begin()) return false;
     // Apply the trim after begin(), which resets the ES8311 DAC gain to 0 dB.
     constexpr uint8_t trim=0xbf-20; // -10 dB, in 0.5 dB steps.
@@ -101,30 +247,67 @@ static bool configure_speaker()
     bool confirmed=M5.In_I2C.writeRegister8(0x18,0x32,trim,100000)
         && M5.In_I2C.readRegister(0x18,0x32,&actual,1,100000) && actual==trim;
     M5.Speaker.setVolume(confirmed?200:112);
-    ESP_LOGI("board_audio","DAC trim %s (register 0x%02x)",confirmed?"confirmed":"using mixer fallback",actual);
+    ESP_LOGI("board_audio","DAC trim %s (register 0x%02x), dma=%ux%u prio=%u",
+             confirmed?"confirmed":"using mixer fallback",actual,
+             (unsigned)cfg.dma_buf_len,(unsigned)cfg.dma_buf_count,(unsigned)cfg.task_priority);
+    start_feeder();
     configured=true;
     return true;
 }
-bool speaker_idle() {return !M5.Speaker.isPlaying(0);}
-bool speaker_writable() { return M5.Speaker.isPlaying(0)<2; }
+bool speaker_idle()
+{
+    if (speaker_ring && xStreamBufferBytesAvailable(speaker_ring)>0) return false;
+    if (feeder_busy.load(std::memory_order_acquire)) return false;
+    return !M5.Speaker.isPlaying(0);
+}
+bool speaker_writable()
+{
+    if (!configured || !speaker_ring) return M5.Speaker.isPlaying(0)<2;
+    return xStreamBufferSpacesAvailable(speaker_ring)>=SPEAKER_BLOCK_FRAMES*sizeof(int16_t);
+}
+size_t speaker_buffered_frames()
+{
+    return speaker_ring ? xStreamBufferBytesAvailable(speaker_ring)/sizeof(int16_t) : 0;
+}
+void speaker_pause(bool paused)
+{
+    bool prev=spk_paused.exchange(paused,std::memory_order_acq_rel);
+    if (prev==paused) return;
+    if (paused) {
+        if (feeder_mutex) xSemaphoreTake(feeder_mutex,portMAX_DELAY);
+        M5.Speaker.stop(0);
+        if (feeder_mutex) xSemaphoreGive(feeder_mutex);
+    } else if (feeder_wake) {
+        xSemaphoreGive(feeder_wake);
+    }
+}
 bool speaker_play(const int16_t *stereo, size_t frames, unsigned volume)
 {
     if (frames>SPEAKER_BLOCK_FRAMES || !configure_speaker()) return false;
-    if (last_volume!=volume) {
-        // Give sensitive earphones a wider quiet range. The M5 mixer squares
-        // this control, so convert the desired amplitude into mixer units.
-        float level=volume*0.01f;
-        float amplitude=level*(0.12f+0.88f*level);
-        M5.Speaker.setChannelVolume(0,std::lround(255.0f*std::sqrt(amplitude)));
-        last_volume=volume;
+    target_volume.store(volume,std::memory_order_relaxed);
+    if (speaker_ring) {
+        for (size_t n=0;n<frames;n++)
+            speaker_mono_scratch[n]=((int32_t)stereo[2*n]+stereo[2*n+1])/2;
+        size_t bytes=frames*sizeof(int16_t);
+        size_t sent=xStreamBufferSend(speaker_ring,speaker_mono_scratch,bytes,0);
+        if (sent && feeder_wake) xSemaphoreGive(feeder_wake);
+        return sent==bytes;
     }
+    apply_speaker_volume(volume);
     for (size_t n=0;n<frames;n++)
         speaker_blocks[slot][n]=((int32_t)stereo[2*n]+stereo[2*n+1])/2;
     bool ok=M5.Speaker.playRaw(speaker_blocks[slot],frames,48000,false,1,0);
     if (ok) slot=(slot+1)%3;
     return ok;
 }
-void speaker_stop() { M5.Speaker.stop(0); }
+void speaker_stop()
+{
+    if (feeder_mutex) xSemaphoreTake(feeder_mutex,portMAX_DELAY);
+    stop_gen.fetch_add(1,std::memory_order_acq_rel);
+    if (speaker_ring) xStreamBufferReset(speaker_ring);
+    M5.Speaker.stop(0);
+    if (feeder_mutex) xSemaphoreGive(feeder_mutex);
+}
 
 void board_brightness(unsigned value) { M5.Display.setBrightness(255*value/100); }
 
