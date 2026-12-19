@@ -23,6 +23,7 @@ typedef struct {
     char clock[24], ip[16], wifi_name[33];
     const char *net_status;
     bool memory_info;
+    uint8_t pcm_kib,pcm_capacity_kib;
     unsigned swap_in,swap_out,swap_kib,swap_resident_kib;
     unsigned sd_clock_khz;
     bool online, scanning, joining, synced, sending;
@@ -57,7 +58,8 @@ enum { KEY_DIM=0x13, KEY_BRIGHTEN=0x14, KEY_NOTE_LEFT=0x1c, KEY_NOTE_RIGHT=0x1d,
 char read_key(bool volume_gestures,bool home_navigation);
 bool speaker_writable(void);
 enum { SPEAKER_BLOCK_FRAMES=1024 };
-bool speaker_play(const int16_t *stereo, size_t frames, unsigned volume);
+// Consumes the output block, which may be downmixed in place.
+bool speaker_play(int16_t *stereo, size_t frames, unsigned volume);
 void speaker_stop(void);
 #ifdef __cplusplus
 }
